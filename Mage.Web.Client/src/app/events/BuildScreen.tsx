@@ -18,7 +18,8 @@ import { CardFace } from '../ui/CardFace';
 import { warmCards } from '../ui/imageCache';
 import { BASICS, countBasics, initialMain, isBasic, toDeckLists, type BasicName } from './buildDeck';
 import { applyPlan } from '../../core/decks/sideboardPlans';
-import { curveColumns, faceOf, poolEntry, poolKey, type PoolCard } from './pool';
+import { countPoolColors, curveColumns, faceOf, poolEntry, poolKey, type PoolCard, type PoolSortMode } from './pool';
+import { ColorCounters, readSortMode, saveSortMode, SortToggle } from './PoolToolbar';
 import { SideboardPlanBar } from './SideboardPlanBar';
 import styles from './Build.module.css';
 
@@ -98,8 +99,12 @@ function Builder({ construct }: { construct: ConstructState }) {
 
   const inDeck = useMemo(() => pool.filter((card) => main.has(card.id!)), [pool, main]);
   const inPool = useMemo(() => pool.filter((card) => !main.has(card.id!) && !(construct.limited && isBasic(card)) && matchesColors(card, info, colors)), [pool, main, construct.limited, info, colors]);
-  const deckColumns = useMemo(() => curveColumns(inDeck, info), [inDeck, info]);
-  const poolColumns = useMemo(() => curveColumns(inPool, info), [inPool, info]);
+  const [poolSort, setPoolSort] = useState<PoolSortMode>(() => readSortMode('playmat.poolSort'));
+  const [deckSort, setDeckSort] = useState<PoolSortMode>(() => readSortMode('playmat.deckSort'));
+  const deckColumns = useMemo(() => curveColumns(inDeck, info, deckSort), [inDeck, info, deckSort]);
+  const poolColumns = useMemo(() => curveColumns(inPool, info, poolSort), [inPool, info, poolSort]);
+  const poolCounts = useMemo(() => countPoolColors(inPool, info), [inPool, info]);
+  const deckCounts = useMemo(() => countPoolColors(inDeck, info), [inDeck, info]);
   const landCount = Object.values(basics).reduce((sum, value) => sum + value, 0);
   const total = inDeck.length + (construct.limited ? landCount : 0);
   // sideboarding a constructed deck: the server took it at its starting size, so it can always go back to that, even
@@ -194,6 +199,8 @@ function Builder({ construct }: { construct: ConstructState }) {
               );
             })}
           </div>
+          <ColorCounters counts={poolCounts} />
+          <SortToggle mode={poolSort} onChange={(mode) => { setPoolSort(mode); saveSortMode('playmat.poolSort', mode); }} />
           <p className={styles.tip}>Click a card to move it between the pool and your deck.</p>
         </div>
         <Columns
@@ -210,6 +217,8 @@ function Builder({ construct }: { construct: ConstructState }) {
       <section className={[styles.zone, styles.deckZone].join(' ')} aria-label={`Deck, ${inDeck.length} cards`}>
         <div className={styles.zoneHead}>
           <h2>Deck <span>{inDeck.length}</span></h2>
+          <ColorCounters counts={deckCounts} />
+          <SortToggle mode={deckSort} onChange={(mode) => { setDeckSort(mode); saveSortMode('playmat.deckSort', mode); }} />
           {construct.limited && (
             <div className={styles.basics} aria-label="Basic lands">
               {BASICS.map((basic) => (

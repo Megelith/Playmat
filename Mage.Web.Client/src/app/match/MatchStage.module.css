@@ -56,6 +56,24 @@
   flex-basis: 100%;
 }
 
+.walkerDivider {
+  position: relative;
+  width: 0;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.walkerDivider::after {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: rgb(var(--ink-rgb) / 0.24);
+}
+
 /* past the smallest card size the groups overlap, fanned like a hand: the padding keeps the fan centred, and the
    hovered card comes to the front */
 .rowOverlap {
@@ -656,4 +674,111 @@
   .dieFaceSettled {
     animation: none;
   }
+}
+
+
+.arrangeBar {
+  position: absolute;
+  right: 24px;
+  top: 84px;
+  z-index: var(--z-vfx);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.arrangeBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(var(--mat-rgb) / 0.85);
+  box-shadow: inset 0 0 0 1.5px var(--ink-ghost), 0 4px 12px rgb(0 0 0 / 0.35);
+  color: var(--ink);
+  font-family: var(--font-print);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.arrangeBtn:hover {
+  color: var(--ink-strong);
+  box-shadow: inset 0 0 0 1.5px var(--ink-soft), 0 4px 12px rgb(0 0 0 / 0.45);
+}
+
+.arrangeBtnOn {
+  background: rgb(var(--brass-rgb, 212 168 79) / 0.28);
+  box-shadow: inset 0 0 0 1.5px var(--brass-ink, var(--ink-strong)), 0 4px 14px rgb(0 0 0 / 0.45);
+  color: var(--ink-strong);
+}
+
+.combatArena {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 0 8px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.combatArenaScroll {
+  justify-content: flex-start;
+  overflow-x: auto;
+  overflow-y: visible;
+  pointer-events: auto;
+  scrollbar-width: thin;
+}
+
+.combatLane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  border-radius: 14px;
+  pointer-events: none;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.combatLaneBlocked {
+  background: rgb(var(--ink-rgb) / 0.045);
+  box-shadow: inset 0 0 0 1.5px rgb(var(--brass-rgb, 212 168 79) / 0.36);
+}
+
+.combatLaneUnblocked {
+  background: rgb(var(--ink-rgb) / 0.025);
+  box-shadow: inset 0 0 0 1px rgb(var(--ink-rgb) / 0.14);
+}
+
+.combatHalfTop {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  box-sizing: border-box;
+  pointer-events: auto;
+}
+
+.combatHalfBottom {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  box-sizing: border-box;
+  pointer-events: auto;
+}
+
+.combatEmptySlot {
+  font-family: var(--font-display, inherit);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgb(var(--ink-rgb) / 0.34);
+  pointer-events: none;
+  user-select: none;
+  padding: 6px 4px;
 }

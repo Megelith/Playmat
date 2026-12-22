@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ChevronRight, Eye, Layers, Package, Shuffle, Swords, Trophy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { eliminationRounds, fitPlayers, isCubeFromDeck, maxPoolSets, PACK_SOURCES, planEvent, playerCounts, TIMINGS, type EventChoice, type EventKind, type PackSource } from '../../core/events/eventPlan';
+import { buildBlockPresets, eliminationRounds, fitPlayers, isCubeFromDeck, maxPoolSets, PACK_SOURCES, planEvent, playerCounts, TIMINGS, type EventChoice, type EventKind, type PackSource } from '../../core/events/eventPlan';
 import type { ExpansionSetInfo, PlayerType, TableView, TimingOption } from '../../protocol/generated/views';
 import type { WebTournamentOptions } from '../../protocol/options';
 import { api } from '../connection';
@@ -260,6 +260,7 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
     () => (sets.data ?? []).filter((set) => set.hasBoosters).sort((a, b) => (b.releaseDate ?? 0) - (a.releaseDate ?? 0)),
     [sets.data],
   );
+  const blockPresets = useMemo(() => buildBlockPresets(boosterSets), [boosterSets]);
   const decks = useDecks();
   const roster = useDeckRoster();
   const cubes = useMemo(() => [...(server.data?.draftCubes ?? [])].sort((a, b) => a.localeCompare(b)), [server.data?.draftCubes]);
@@ -269,12 +270,14 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
   const [source, setSource] = useState<PackSource>('set');
   const [name, setName] = useState('');
   const [setCode, setSetCode] = useState('');
+  const [blockName, setBlockName] = useState('');
+  const [customPacks, setCustomPacks] = useState<string[] | null>(null);
   const [pool, setPool] = useState<string[] | null>(null);
   const [cubeName, setCubeName] = useState('');
   const [cubeDeckId, setCubeDeckId] = useState<string>('');
   const [jumpstartPacks, setJumpstartPacks] = useState<{ name: string; text: string } | null>(null);
   const [seats, setSeats] = useState(initialKind === 'draft' ? 8 : 4);
-  const [fillAi, setFillAi] = useState(true);
+  const [aiSeats, setAiSeats] = useState<number | null>(null);
   const [swiss, setSwiss] = useState(true);
   const [rounds, setRounds] = useState(3);
   const [bestOf3, setBestOf3] = useState(false);
@@ -286,6 +289,12 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
 
   const chosenDeckId = roster.find((deck) => deck.id === deckId)?.id ?? roster[0]?.id ?? null;
   const chosenSet = setCode || boosterSets[0]?.setCode || '';
+  const packCount = kind === 'sealed' ? 6 : 3;
+  const activeBlock = blockPresets.find((b) => b.blockName === (blockName || blockPresets[0]?.blockName)) ?? null;
+  const defaultBlockPacks = activeBlock
+    ? (kind === 'sealed' ? activeBlock.sealedPacks : activeBlock.draftPacks)
+    : Array.from({ length: packCount }, () => chosenSet);
+  const chosenPacks = (customPacks && customPacks.length === packCount) ? customPacks : defaultBlockPacks;
   // the six newest sets until the host picks a pool
   const chosenPool = pool ?? boosterSets.slice(0, 6).map((set) => set.setCode ?? '');
   const chosenCube = cubeName || cubes.find((cube) => !isCubeFromDeck(cube)) || '';
@@ -300,6 +309,10 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
   const swissChosen = swiss && !structureFixed;
   const counts = playerCounts(kind, swissChosen, source, types);
   const players = fitPlayers(seats, counts);
+  const maxAi = Math.max(0, players - 1);
+  const aiCount = aiSeats === null ? maxAi : Math.min(aiSeats, maxAi);
+  const openHumans = maxAi - aiCount;
+  const allAi = aiCount === maxAi;
 
   const choice: EventChoice = {
     kind,
@@ -307,6 +320,7 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
     source,
     players,
     setCode: chosenSet,
+    packs: chosenPacks,
     pool: chosenPool,
     cubeName: chosenCube,
     cubeFromDeck: cubeDeckId ? { pending: cubeDeckId } : undefined,
@@ -320,7 +334,16 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
   function chooseKind(next: EventKind) {
     setKind(next);
     setSource('set');
+    setCustomPacks(null);
     setSeats(next === 'draft' ? 8 : 4);
+  }
+
+  function selectBlock(nextBlock: string) {
+    setBlockName(nextBlock);
+    const preset = blockPresets.find((b) => b.blockName === nextBlock);
+    if (preset) {
+      setCustomPacks(kind === 'sealed' ? [...preset.sealedPacks] : [...preset.draftPacks]);
+    }
   }
 
   async function readPacks(file: File | undefined) {
@@ -343,7 +366,11 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
       if (typeof plan === 'string') throw new Error(plan);
       // the server's draft bot only drafts and concedes every game; this AI drafts, builds and plays
       const aiType: PlayerType = 'COMPUTER_MAD';
-      const playerTypes: PlayerType[] = ['HUMAN', ...Array.from({ length: players - 1 }, () => (fillAi ? aiType : 'HUMAN' as PlayerType))];
+      const playerTypes: PlayerType[] = [
+        'HUMAN',
+        ...Array.from({ length: openHumans }, () => 'HUMAN' as PlayerType),
+        ...Array.from({ length: aiCount }, () => aiType),
+      ];
       const options: WebTournamentOptions = {
         name: name.trim() || translate(`events.defaultName.${kind}`, { name: userName }),
         tournamentType: plan.tournamentType,
@@ -371,14 +398,12 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
         warmDeck(deck);
       }
       if (!await api.roomJoinTournament(roomId, tableId, userName, 'HUMAN', 1, deck)) throw new Error(translate('events.yourSeatRefused'));
-      if (fillAi) {
-        for (let seat = 1; seat < players; seat++) {
-          const joined = await api.roomJoinTournament(roomId, tableId, `Bot ${seat}`, playerTypes[seat], 4, deck);
-          if (!joined) throw new Error(translate('events.aiSeatRefused'));
-        }
-        if (!await api.tournamentStart(roomId, tableId)) throw new Error(translate('events.couldNotStart'));
+      for (let seat = 1; seat <= aiCount; seat++) {
+        const joined = await api.roomJoinTournament(roomId, tableId, `Bot ${seat}`, aiType, 4, deck);
+        if (!joined) throw new Error(translate('events.aiSeatRefused'));
       }
-      notify(translate(fillAi ? 'events.starting' : 'events.opened'), translate(fillAi ? 'events.starting.detail' : 'events.opened.detail'));
+      if (allAi && !await api.tournamentStart(roomId, tableId)) throw new Error(translate('events.couldNotStart'));
+      notify(translate(allAi ? 'events.starting' : 'events.opened'), translate(allAi ? 'events.starting.detail' : 'events.opened.detail'));
       refreshTables();
       onOpenChange(false);
     } catch (error) {
@@ -399,7 +424,7 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
           {problem && problem !== 'Loading…' && <p className={styles.problem} role="status">{problem}</p>}
           <Button variant="quiet" onClick={() => onOpenChange(false)}>{t('events.cancel')}</Button>
           <Button variant="decision" busy={busy} disabled={!!problem || (!limited && !chosenDeckId)} onClick={() => void create()}>
-            {fillAi ? t('events.start') : t('events.openEvent')}
+            {allAi ? t('events.start') : t('events.openEvent')}
           </Button>
         </>
       )}
@@ -486,6 +511,16 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
               {(counts.length ? counts : [players]).map((count) => <option key={count} value={count}>{count}</option>)}
             </select>
           </label>
+          <label className={styles.control}>
+            <span>{t('events.aiPlayers')}</span>
+            <select value={aiCount} onChange={(event) => setAiSeats(Number(event.target.value))}>
+              {Array.from({ length: maxAi + 1 }, (_, count) => (
+                <option key={count} value={count}>
+                  {count === 0 ? t('events.aiPlayers.none') : count === maxAi ? t('events.aiPlayers.fill', { count }) : String(count)}
+                </option>
+              ))}
+            </select>
+          </label>
           {!structureFixed && (
             <label className={styles.control}>
               <span>{t('events.structure')}</span>
@@ -534,6 +569,56 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
           )}
         </div>
 
+        {limited && kind !== 'jumpstart' && source === 'block' && (
+          <fieldset className={styles.pool}>
+            <legend>Block &amp; Pack Order ({packCount} packs)</legend>
+            <div className={styles.blockTop}>
+              <label className={styles.control}>
+                <span>Block preset</span>
+                <select
+                  value={activeBlock?.blockName ?? ''}
+                  onChange={(event) => selectBlock(event.target.value)}
+                  disabled={sets.isPending}
+                >
+                  {blockPresets.map((b) => (
+                    <option key={b.blockName} value={b.blockName}>
+                      {b.blockName} ({b.sets.map((s) => s.setCode).join(' / ')})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button
+                size="sm"
+                variant="quiet"
+                onClick={() => setCustomPacks([...chosenPacks].reverse())}
+                disabled={chosenPacks.length === 0}
+              >
+                Reverse pack order
+              </Button>
+            </div>
+            <div className={styles.grid}>
+              {chosenPacks.map((packCode, idx) => (
+                <label key={idx} className={styles.control}>
+                  <span>Pack {idx + 1}</span>
+                  <select
+                    value={packCode}
+                    onChange={(event) => {
+                      const next = [...chosenPacks];
+                      next[idx] = event.target.value;
+                      setCustomPacks(next);
+                    }}
+                    disabled={sets.isPending}
+                  >
+                    {boosterSets.map((set) => (
+                      <option key={set.setCode} value={set.setCode}>{set.name} ({set.setCode})</option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
+
         {usesPool && (
           <SetPool
             sets={boosterSets}
@@ -555,10 +640,9 @@ function HostDialog({ open, initialKind, onOpenChange }: { open: boolean; initia
           <p className={styles.hint}>{t('events.cubeHint')}</p>
         )}
 
-        <label className={styles.check}>
-          <input type="checkbox" checked={fillAi} onChange={(event) => setFillAi(event.target.checked)} />
-          <span>{t('events.fillAi')}</span>
-        </label>
+        {aiCount > 0 && openHumans > 0 && (
+          <p className={styles.hint}>{t('events.aiPlayers.openHint', { count: openHumans })}</p>
+        )}
       </div>
     </Dialog>
   );

@@ -1,11 +1,13 @@
 import { useQuery } from '@tanstack/react-query';
-import { Eye, Hammer, LogOut, Trophy } from 'lucide-react';
+import { Eye, Hammer, LogOut, Play, Trophy } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { TournamentPlayerView } from '../../protocol/generated/views';
 import { api } from '../connection';
 import { useEvents } from '../stores/events';
+import { useGames } from '../stores/games';
 import { useSession } from '../stores/session';
+import { notify } from '../stores/toasts';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { Zone } from '../ui/Zone';
@@ -33,6 +35,7 @@ export function EventScreen() {
   const construct = useEvents((state) => state.construct);
   const userName = useSession((state) => state.userName);
   const [quitting, setQuitting] = useState(false);
+  const [watchingId, setWatchingId] = useState<string | null>(null);
   // pushed updates arrive while joined; polling covers a reload or a spectator
   const polled = useQuery({
     queryKey: ['tournament', tournamentId],
@@ -55,6 +58,64 @@ export function EventScreen() {
   const finished = view.tournamentState === 'FINISHED' || live?.over;
   const rounds = view.rounds ?? [];
   const buildPending = construct && !construct.submitted && (!live?.tableId || construct.parentTableId === live.tableId || construct.tableId === live.tableId);
+
+  async function rejoinGame(gameId: string) {
+    if (watchingId) return;
+    setWatchingId(gameId);
+    try {
+      const existing = useGames.getState().sessions[gameId];
+      if (!existing || existing.getState().mode !== 'play') {
+        useGames.getState().open(gameId, null, 'play', {
+          tableId: null,
+          parentTableId: live?.tableId ?? null,
+        });
+        try {
+          await api.gameJoin(gameId);
+        } catch (error) {
+          useGames.getState().forget(gameId);
+          notify("Can't rejoin this game", error instanceof Error ? error.message : String(error), 'error');
+          return;
+        }
+      }
+      if (tournamentId && useEvents.getState().currentTournamentId !== tournamentId) {
+        useEvents.setState({ currentTournamentId: tournamentId });
+      }
+      navigate(`/game/${gameId}`);
+    } finally {
+      setWatchingId(null);
+    }
+  }
+
+  async function watchGame(gameId: string) {
+    if (watchingId) return;
+    setWatchingId(gameId);
+    try {
+      if (!useGames.getState().sessions[gameId]) {
+        useGames.getState().open(gameId, null, 'watch', {
+          tableId: null,
+          parentTableId: live?.tableId ?? null,
+        });
+        try {
+          const ok = await api.gameWatchStart(gameId);
+          if (!ok) {
+            useGames.getState().forget(gameId);
+            notify("Can't watch this game", 'This game cannot be watched right now.', 'error');
+            return;
+          }
+        } catch (error) {
+          useGames.getState().forget(gameId);
+          notify("Can't watch this game", error instanceof Error ? error.message : String(error), 'error');
+          return;
+        }
+      }
+      if (tournamentId && useEvents.getState().currentTournamentId !== tournamentId) {
+        useEvents.setState({ currentTournamentId: tournamentId });
+      }
+      navigate(`/game/${gameId}`);
+    } finally {
+      setWatchingId(null);
+    }
+  }
 
   return (
     <div className={styles.page}>
@@ -121,8 +182,29 @@ export function EventScreen() {
                         <li key={game.matchId ?? index} className={[styles.pairing, mine ? styles.minePairing : ''].join(' ')}>
                           <span className={styles.pairingPlayers}>{game.players}</span>
                           <span className={styles.pairingResult}>{game.result || game.state}</span>
+                          {running && mine && game.gameId && (
+                            <Button
+                              variant="decision"
+                              size="sm"
+                              icon={<Play size={15} />}
+                              busy={watchingId === game.gameId}
+                              disabled={watchingId === game.gameId}
+                              onClick={() => void rejoinGame(game.gameId!)}
+                            >
+                              Rejoin
+                            </Button>
+                          )}
                           {running && !mine && game.gameId && (
-                            <Button variant="quiet" size="sm" icon={<Eye size={15} />} onClick={() => api.gameWatchStart(game.gameId!).catch(() => undefined)}>Watch</Button>
+                            <Button
+                              variant="quiet"
+                              size="sm"
+                              icon={<Eye size={15} />}
+                              busy={watchingId === game.gameId}
+                              disabled={watchingId === game.gameId}
+                              onClick={() => void watchGame(game.gameId!)}
+                            >
+                              Watch
+                            </Button>
                           )}
                         </li>
                       );

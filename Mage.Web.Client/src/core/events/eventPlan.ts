@@ -1,4 +1,4 @@
-import type { TimingOption, TournamentTypeView } from '../../protocol/generated/views';
+import type { ExpansionSetInfo, TimingOption, TournamentTypeView } from '../../protocol/generated/views';
 import type { WebLimitedOptions } from '../../protocol/options';
 
 /**
@@ -9,7 +9,7 @@ import type { WebLimitedOptions } from '../../protocol/options';
 export type EventKind = 'draft' | 'sealed' | 'jumpstart' | 'constructed';
 
 /** where the packs come from */
-export type PackSource = 'set' | 'cube' | 'random' | 'reshuffled' | 'richMan' | 'richManCube' | 'custom';
+export type PackSource = 'set' | 'block' | 'cube' | 'random' | 'reshuffled' | 'richMan' | 'richManCube' | 'custom';
 
 /** the server's cube that drafts a list the host uploads; its name in the cube list carries a note after this */
 export const CUBE_FROM_DECK = 'Cube From Deck';
@@ -26,6 +26,7 @@ export function maxPoolSets(source: PackSource, players: number): number {
 export const PACK_SOURCES: Record<'draft' | 'sealed' | 'jumpstart', { value: PackSource; label: string; detail: string }[]> = {
   draft: [
     { value: 'set', label: 'One set', detail: 'Three packs of the set you pick.' },
+    { value: 'block', label: 'Block / Mixed', detail: 'Pick a block or choose each of the 3 packs.' },
     { value: 'cube', label: 'Cube', detail: 'Packs from a cube list.' },
     { value: 'random', label: 'Random sets', detail: 'Each pack from a random set in your pool.' },
     { value: 'reshuffled', label: 'Reshuffled', detail: 'Packs made from all the cards of your pool, mixed.' },
@@ -34,6 +35,7 @@ export const PACK_SOURCES: Record<'draft' | 'sealed' | 'jumpstart', { value: Pac
   ],
   sealed: [
     { value: 'set', label: 'One set', detail: 'Six packs of the set you pick.' },
+    { value: 'block', label: 'Block / Mixed', detail: 'Pick a block or choose each of the 6 packs.' },
     { value: 'cube', label: 'Cube', detail: 'Six packs from a cube list.' },
   ],
   jumpstart: [
@@ -56,6 +58,8 @@ export interface EventChoice {
   players: number;
   /** the set for 'set' drafts and sealed */
   setCode: string;
+  /** per-pack set codes for 'block' drafts (3) and sealed (6) */
+  packs?: string[];
   /** the set pool for random, reshuffled and rich man drafts */
   pool: string[];
   cubeName: string;
@@ -81,7 +85,7 @@ export function tournamentTypeName(kind: EventKind, swiss: boolean, source: Pack
   if (kind === 'jumpstart') return source === 'custom' ? 'Jumpstart Elimination (Custom)' : `Jumpstart ${structure}`;
   const base = kind === 'draft' ? `Booster Draft ${structure}` : `Sealed ${structure}`;
   const suffix: Record<PackSource, string> = {
-    set: '', cube: ' (Cube)', random: ' (Random)', reshuffled: ' (Reshuffled)', richMan: ' (Rich Man)', richManCube: ' (Rich Man Cube)', custom: '',
+    set: '', block: '', cube: ' (Cube)', random: ' (Random)', reshuffled: ' (Reshuffled)', richMan: ' (Rich Man)', richManCube: ' (Rich Man Cube)', custom: '',
   };
   return base + suffix[source];
 }
@@ -150,9 +154,60 @@ export function planEvent(choice: EventChoice, types: TournamentTypeView[]): Eve
     limitedOptions.sets = type.reshuffled
       ? [...choice.pool]
       : shuffled(choice.pool, choice.random ?? Math.random).slice(0, maxPoolSets(choice.source, choice.players));
+  } else if (choice.source === 'block') {
+    const needed = type.numBoosters ?? 0;
+    const packs = (choice.packs ?? []).slice(0, needed);
+    if (packs.length !== needed || packs.some((code) => !code)) return 'Pick a set for every pack.';
+    limitedOptions.sets = packs;
   } else {
     if (!choice.setCode) return 'Pick a set.';
     limitedOptions.sets = Array.from({ length: type.numBoosters ?? 0 }, () => choice.setCode);
   }
   return { tournamentType, limitedOptions };
+}
+
+
+export interface BlockPreset {
+  blockName: string;
+  sets: ExpansionSetInfo[];
+  draftPacks: string[];
+  sealedPacks: string[];
+}
+
+const NON_BLOCK_GROUPS = new Set([
+  'Reprint',
+  'Promo',
+  'Command Zone',
+  'Duel Decks',
+  'Masterpiece Series',
+  'From the Vault',
+  'Signature Spellbook',
+  'Jumpstart',
+  'Commander Legends',
+]);
+
+/** Groups booster sets that share a blockName (excluding generic reprint/promo buckets) into 3-pack draft & 6-pack sealed presets. */
+export function buildBlockPresets(boosterSets: readonly ExpansionSetInfo[]): BlockPreset[] {
+  const byBlock = new Map<string, ExpansionSetInfo[]>();
+  for (const set of boosterSets) {
+    const block = set.blockName?.trim();
+    if (!block || NON_BLOCK_GROUPS.has(block) || !set.setCode) continue;
+    const list = byBlock.get(block) ?? [];
+    list.push(set);
+    byBlock.set(block, list);
+  }
+  const presets: BlockPreset[] = [];
+  for (const [blockName, raw] of byBlock) {
+    if (raw.length < 2) continue;
+    const sets = [...raw].sort((a, b) => (a.releaseDate ?? 0) - (b.releaseDate ?? 0));
+    const codes = sets.map((s) => s.setCode!);
+    const draftPacks = codes.length >= 3
+      ? [codes[0], codes[1], codes[2]]
+      : [codes[0], codes[0], codes[1]];
+    const sealedPacks = codes.length >= 3
+      ? [codes[0], codes[0], codes[1], codes[1], codes[2], codes[2]]
+      : [codes[0], codes[0], codes[0], codes[1], codes[1], codes[1]];
+    presets.push({ blockName, sets, draftPacks, sealedPacks });
+  }
+  return presets.sort((a, b) => (b.sets[b.sets.length - 1]?.releaseDate ?? 0) - (a.sets[a.sets.length - 1]?.releaseDate ?? 0));
 }

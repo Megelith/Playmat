@@ -2,6 +2,14 @@ import { create } from 'zustand';
 import type { CardView } from '../../protocol/generated/views';
 import type { DieRoll } from '../../core/game/dieRoll';
 
+function readCombatAlign(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem('playmat.combatAlign') !== 'false' : true;
+  } catch {
+    return true;
+  }
+}
+
 /** Local, per-match UI state: what is hovered, held or open. Game state lives in the GameSession. */
 interface MatchUiState {
   /** card shown large next to the pointer */
@@ -33,6 +41,12 @@ interface MatchUiState {
   hoveredStackId: string | null;
   /** most recent die roll shown in DieRollBanner (#486) */
   dieRoll: { key: number; roll: DieRoll; sourceCard: CardView | null } | null;
+  /** auto-align attackers and blockers face-to-face across the center seam during combat */
+  combatAlign: boolean;
+  /** per-permanent stage offsets while decoupled from their zone rows */
+  freeOffsets: Record<string, { dx: number; dy: number }>;
+  /** bumped on every free-move drag or re-dock so arrows & boxes re-measure live */
+  layoutTick: number;
   setZoom(zoom: MatchUiState['zoom']): void;
   setPointer(pointer: MatchUiState['pointer']): void;
   setArrowFrom(point: MatchUiState['arrowFrom']): void;
@@ -47,6 +61,9 @@ interface MatchUiState {
   setHoveredDefender(id: string | null): void;
   setHoveredStackId(id: string | null): void;
   setDieRoll(dieRoll: MatchUiState['dieRoll']): void;
+  setCombatAlign(on: boolean): void;
+  setFreeOffset(id: string, dx: number, dy: number): void;
+  resetFreeOffsets(): void;
 }
 
 export const useMatchUi = create<MatchUiState>((set) => ({
@@ -65,6 +82,9 @@ export const useMatchUi = create<MatchUiState>((set) => ({
   hoveredDefender: null,
   hoveredStackId: null,
   dieRoll: null,
+  combatAlign: readCombatAlign(),
+  freeOffsets: {},
+  layoutTick: 0,
   setZoom: (zoom) => set({ zoom }),
   setPointer: (pointer) => set({ pointer }),
   setArrowFrom: (arrowFrom) => set({ arrowFrom }),
@@ -83,4 +103,20 @@ export const useMatchUi = create<MatchUiState>((set) => ({
   setHoveredDefender: (hoveredDefender) => set({ hoveredDefender }),
   setHoveredStackId: (hoveredStackId) => set({ hoveredStackId }),
   setDieRoll: (dieRoll) => set({ dieRoll }),
+  setCombatAlign: (combatAlign) => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('playmat.combatAlign', String(combatAlign));
+    } catch {
+      // ignore storage errors
+    }
+    set((state) => ({ combatAlign, layoutTick: state.layoutTick + 1 }));
+  },
+  setFreeOffset: (id, dx, dy) => set((state) => ({
+    freeOffsets: { ...state.freeOffsets, [id]: { dx, dy } },
+    layoutTick: state.layoutTick + 1,
+  })),
+  resetFreeOffsets: () => set((state) => ({
+    freeOffsets: {},
+    layoutTick: state.layoutTick + 1,
+  })),
 }));

@@ -16,7 +16,8 @@ import { Button } from '../ui/Button';
 import { CardFace } from '../ui/CardFace';
 import { warmCards } from '../ui/imageCache';
 import { Dialog } from '../ui/Dialog';
-import { curveColumns, faceOf, poolEntry, type PoolCard } from './pool';
+import { countPoolColors, curveColumns, faceOf, poolEntry, type PoolCard, type PoolSortMode } from './pool';
+import { ColorCounters, readSortMode, saveSortMode, SortToggle } from './PoolToolbar';
 import styles from './Draft.module.css';
 
 registerMessages(eventMessages);
@@ -42,7 +43,40 @@ export function DraftScreen() {
   const picks = (draft?.picks ?? NONE) as PoolCard[];
   const entries = useMemo(() => [...booster, ...picks].map(poolEntry), [booster, picks]);
   const info = useCardInfo(entries);
-  const columns = useMemo(() => curveColumns(picks, info), [picks, info]);
+  const [sortMode, setSortMode] = useState<PoolSortMode>(() => readSortMode('playmat.draftSort'));
+  const [cutIds, setCutIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem(`playmat.draftCuts.${draftId}`);
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+  const [cutMode, setCutMode] = useState(false);
+  const [showCuts, setShowCuts] = useState(true);
+  const toggleCut = (id: string) => {
+    setCutIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      try {
+        localStorage.setItem(`playmat.draftCuts.${draftId}`, JSON.stringify([...next]));
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const keptPicks = useMemo(() => picks.filter((c) => !c.id || !cutIds.has(c.id)), [picks, cutIds]);
+  const cutPicks = useMemo(() => picks.filter((c) => !!c.id && cutIds.has(c.id)), [picks, cutIds]);
+  const columns = useMemo(() => {
+    const base = curveColumns(keptPicks, info, sortMode);
+    if (showCuts && cutPicks.length > 0) base.push({ label: 'Cut / SB', cards: cutPicks });
+    return base;
+  }, [keptPicks, cutPicks, info, sortMode, showCuts]);
+  const pickCounts = useMemo(() => countPoolColors(keptPicks, info), [keptPicks, info]);
+  const changeSort = (mode: PoolSortMode) => {
+    setSortMode(mode);
+    saveSortMode('playmat.draftSort', mode);
+  };
   const cardsById = useMemo(() => {
     const map = new Map<string, PoolCard>();
     for (const card of booster) if (card.id) map.set(card.id, card);
@@ -212,11 +246,38 @@ export function DraftScreen() {
       </main>
 
       <section className={styles.picks} aria-label={`Your picks, ${picks.length} cards`}>
-        <h2 className={styles.picksLabel}>Your picks <span>{picks.length}</span></h2>
+        <div className={styles.picksHead}>
+          <h2 className={styles.picksLabel}>Your picks <span>{keptPicks.length}{cutPicks.length > 0 ? ` / ${picks.length}` : ''}</span></h2>
+          <ColorCounters counts={pickCounts} />
+          <div className={styles.picksControls}>
+            <button
+              type="button"
+              className={[styles.cutToggle, cutMode ? styles.cutToggleOn : ''].join(' ')}
+              aria-pressed={cutMode}
+              title="When on, left-clicking a picked card moves it to/from Cut / SB (right-click always toggles)"
+              onClick={() => setCutMode((v) => !v)}
+            >
+              {cutMode ? 'Click: Cut / Restore' : 'Right-click: Cut'}
+            </button>
+            {cutPicks.length > 0 && (
+              <button
+                type="button"
+                className={[styles.cutToggle, showCuts ? styles.cutToggleOn : ''].join(' ')}
+                aria-pressed={showCuts}
+                onClick={() => setShowCuts((v) => !v)}
+              >
+                Cuts ({cutPicks.length})
+              </button>
+            )}
+            <SortToggle mode={sortMode} onChange={changeSort} />
+          </div>
+        </div>
         <div className={styles.columns}>
-          {columns.map((column) => (
-            <div key={column.label} className={styles.column}>
-              <span className={styles.columnLabel}>{column.label}</span>
+          {columns.map((column) => {
+            const isCutCol = column.label === 'Cut / SB';
+            return (
+            <div key={column.label} className={[styles.column, isCutCol ? styles.cutColumn : ''].join(' ')}>
+              <span className={styles.columnLabel}>{column.label} <small>{column.cards.length}</small></span>
               <div className={styles.columnCards} style={{ height: 150 + (column.cards.length - 1) * 26 }}>
                 {column.cards.map((card, index) => {
                   const face = faceOf(card, info);
@@ -225,14 +286,18 @@ export function DraftScreen() {
                     <button
                       key={card.id}
                       type="button"
-                      className={styles.picked}
+                      className={[styles.picked, isCutCol ? styles.pickedCut : ''].join(' ')}
                       data-draft-card-id={card.id}
                       style={{ top: index * 26, zIndex: index }}
                       aria-label={inspectLabel}
-                      onClick={() => openInspect(face)}
+                      onClick={() => {
+                        if (cutMode && card.id) toggleCut(card.id);
+                        else openInspect(face);
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault();
-                        openInspect(face);
+                        if (card.id) toggleCut(card.id);
+                        else openInspect(face);
                       }}
                       onPointerEnter={(event) => showPreview(face, event)}
                       onPointerLeave={() => setPreview(null)}
@@ -243,7 +308,8 @@ export function DraftScreen() {
                 })}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 

@@ -41,6 +41,11 @@ function isLand(permanent: PermanentView): boolean {
   return (permanent.cardTypes ?? []).includes('LAND') && !isFront(permanent);
 }
 
+export function isPlaneswalker(permanent: PermanentView): boolean {
+  const types = permanent.cardTypes ?? [];
+  return types.includes('PLANESWALKER') && !types.includes('CREATURE');
+}
+
 /**
  * Permanents look the same when a player could not tell them apart at a glance. Tapped state is left out on
  * purpose: tapping one land of a stack turns it in place instead of splitting the stack and reshuffling the row.
@@ -128,14 +133,15 @@ export function buildPlayerBoard(player: PlayerView, isMe: boolean, options: Bui
     }
   }
 
-  const front = standalone.filter(isFront);
+  const frontCreatures = standalone.filter((permanent) => isFront(permanent) && !isPlaneswalker(permanent));
+  const frontWalkers = standalone.filter((permanent) => isFront(permanent) && isPlaneswalker(permanent));
   const lands = standalone.filter((permanent) => !isFront(permanent) && isLand(permanent));
   const others = standalone.filter((permanent) => !isFront(permanent) && !isLand(permanent));
-  const unstackFront = Boolean(options.unstackCombat && front.length <= MAX_UNSTACK_COMBAT);
+  const unstackFront = Boolean(options.unstackCombat && (frontCreatures.length + frontWalkers.length) <= MAX_UNSTACK_COMBAT);
   return {
     player,
     isMe,
-    front: groupRow(front, attachmentsByHost, unstackFront),
+    front: [...groupRow(frontCreatures, attachmentsByHost, unstackFront), ...groupRow(frontWalkers, attachmentsByHost, unstackFront)],
     back: [...groupRow(lands, attachmentsByHost), ...groupRow(others, attachmentsByHost)],
   };
 }

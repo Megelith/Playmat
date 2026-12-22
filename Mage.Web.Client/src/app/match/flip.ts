@@ -111,7 +111,7 @@ export function holdFlight(cardId: string): { element: Element; release: (ms: nu
  * `posed` is a pose of the card's own (a hand card lifted under the pointer): while it holds, the card isn't measured,
  * so its place stays the resting one and the lift (a CSS transition) is never taken for a move and flown (#248).
  */
-export function useFlip(cardId: string | undefined, ref: RefObject<HTMLElement | null>, options: { rotation?: number; fallbackOrigin?: string; shift?: number; posed?: boolean } = {}) {
+export function useFlip(cardId: string | undefined, ref: RefObject<HTMLElement | null>, options: { rotation?: number; fallbackOrigin?: string; shift?: number; posed?: boolean; snap?: boolean } = {}) {
   const stage = useStage();
   const rotation = options.rotation ?? 0;
   const shift = options.shift ?? 0;
@@ -142,6 +142,10 @@ export function useFlip(cardId: string | undefined, ref: RefObject<HTMLElement |
     // opponent's spell) comes from its zone's origin. A card that hasn't moved has the same box: no flight.
     const from = before ?? (options.fallbackOrigin ? origins.get(options.fallbackOrigin) ?? null : null);
     placements.set(cardId, now);
+    if (options.snap) {
+      shifted.current = shift;
+      return;
+    }
     if (shifted.current !== shift) {
       shifted.current = shift;
       return;

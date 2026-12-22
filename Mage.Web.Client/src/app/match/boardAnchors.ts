@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useMatchUi } from './matchUi';
 import { toStagePoint, useStage } from './stageContext';
 
 export interface StageBox {
@@ -11,12 +12,15 @@ export interface StageBox {
 /** Where board objects (by data-object-id) sit on the stage, re-measured for a moment after they change, as cards fly in. */
 export function useObjectBoxes(ids: readonly string[]): ReadonlyMap<string, StageBox> {
   const stage = useStage();
+  const layoutTick = useMatchUi((state) => state.layoutTick);
+  const hasFreeOffsets = useMatchUi((state) => Object.keys(state.freeOffsets).length > 0);
   const [boxes, setBoxes] = useState<ReadonlyMap<string, StageBox>>(new Map());
   const key = ids.join(',');
 
   useEffect(() => {
     let frames = 0;
     let handle = 0;
+    const maxFrames = hasFreeOffsets && layoutTick > 0 ? 2 : 40;
     const measure = () => {
       const next = new Map<string, StageBox>();
       for (const id of key ? key.split(',') : []) {
@@ -27,11 +31,11 @@ export function useObjectBoxes(ids: readonly string[]): ReadonlyMap<string, Stag
         next.set(id, { x: topLeft.x, y: topLeft.y, width: rect.width / stage.scale, height: rect.height / stage.scale });
       }
       setBoxes((previous) => (sameBoxes(previous, next) ? previous : next));
-      if (++frames < 40) handle = requestAnimationFrame(measure);
+      if (++frames < maxFrames) handle = requestAnimationFrame(measure);
     };
     handle = requestAnimationFrame(measure);
     return () => cancelAnimationFrame(handle);
-  }, [key, stage]);
+  }, [key, stage, layoutTick, hasFreeOffsets]);
 
   return boxes;
 }

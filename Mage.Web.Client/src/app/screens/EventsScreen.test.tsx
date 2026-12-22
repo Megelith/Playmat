@@ -84,4 +84,39 @@ describe('EventsScreen', () => {
     expect(screen.getByRole('button', { name: 'Leave' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
   });
+
+  test('allows mixing human and AI seats when hosting an event', async () => {
+    vi.spyOn(api, 'getExpansionSets').mockResolvedValue([
+      { setCode: 'FDN', name: 'Foundations', hasBoosters: true, releaseDate: 20241115 },
+    ]);
+    const createSpy = vi.spyOn(api, 'roomCreateTournament').mockResolvedValue({ tableId: 't-mix' });
+    const joinSpy = vi.spyOn(api, 'roomJoinTournament').mockResolvedValue(true);
+    const startSpy = vi.spyOn(api, 'tournamentStart').mockResolvedValue(true);
+
+    queryClient.setQueryData(['serverState'], {
+      tournamentTypes: [{ name: 'Booster Draft Elimination', elimination: true }, { name: 'Booster Draft Swiss', elimination: false }],
+      deckTypes: ['Limited'],
+    });
+    renderEvents([], 'wolfy');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Host an event' }));
+    const playersSelect = await screen.findByLabelText('Players') as HTMLSelectElement;
+    fireEvent.change(playersSelect, { target: { value: '4' } });
+    const aiSelect = screen.getByLabelText('AI players') as HTMLSelectElement;
+    fireEvent.change(aiSelect, { target: { value: '2' } });
+
+    expect(screen.getByText('AI players join right away; 1 seat stays open for other humans.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Open event' }));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy.mock.calls[0][1].playerTypes).toEqual(['HUMAN', 'HUMAN', 'COMPUTER_MAD', 'COMPUTER_MAD']);
+    await waitFor(() => expect(joinSpy).toHaveBeenCalledTimes(3));
+    expect(joinSpy.mock.calls[0][2]).toBe('wolfy');
+    expect(joinSpy.mock.calls[0][3]).toBe('HUMAN');
+    expect(joinSpy.mock.calls[1][2]).toBe('Bot 1');
+    expect(joinSpy.mock.calls[1][3]).toBe('COMPUTER_MAD');
+    expect(joinSpy.mock.calls[2][2]).toBe('Bot 2');
+    expect(joinSpy.mock.calls[2][3]).toBe('COMPUTER_MAD');
+    expect(startSpy).not.toHaveBeenCalled();
+  });
 });

@@ -344,3 +344,15 @@
     grid-row: 1 / span 2;
   }
 }
+
+
+.blockTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.blockTop > label {
+  flex: 1 1 260px;
+}

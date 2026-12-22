@@ -37,6 +37,15 @@ describe('buildPlayerBoard', () => {
     expect(tapped.back[0].members.map((p) => p.id)).toEqual(['a', 'b']);
   });
 
+  it('separates planeswalkers to the right of creatures in the front row', () => {
+    const board = buildPlayerBoard(player('me', [
+      permanent('jace', { name: 'Jace', cardTypes: ['PLANESWALKER'] }),
+      permanent('bear', { name: 'Bear', cardTypes: ['CREATURE'] }),
+      permanent('gideon', { name: 'Gideon', cardTypes: ['PLANESWALKER', 'CREATURE'] }),
+    ]), true);
+    expect(board.front.map((group) => group.key)).toEqual(['bear', 'gideon', 'jace']);
+  });
+
   it('tucks attachments behind their host', () => {
     const board = buildPlayerBoard(player('me', [
       permanent('bear', { name: 'Bear', cardTypes: ['CREATURE'] }),

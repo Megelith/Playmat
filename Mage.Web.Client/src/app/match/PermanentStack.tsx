@@ -2,7 +2,7 @@ import {
   Anvil, ArrowUpToLine, Castle, Crosshair, Eye, EyeOff, Feather, FlaskConical, Footprints, HeartPulse, Lock, LockOpen, Shield, ShieldCheck,
   ShieldHalf, Skull, Sword, Swords, Users, Zap, type LucideIcon,
 } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import { roomDoors } from '../../core/game/rooms';
 import { keywordEffects, keywordMarks, type KeywordEffect, type MarkedKeyword } from '../../core/game/keywords';
 import type { PermanentView } from '../../protocol/generated/views';
@@ -233,25 +233,42 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
   const swaySeed = useMemo(() => hashSeed(cardKey(permanent)), [permanent]);
   // fancy combat effects (#413): taps snap with a small overshoot, attackers lift off the mat
   const fancy = useSettings((state) => state.settings.combatFx) !== 'simple' && motion;
-  useFlip(cardKey(permanent), ref, { rotation: tapped ? 90 : 0 });
+  const freeOffset = useMatchUi((state) => state.freeOffsets[id]);
+  const setFreeOffset = useMatchUi((state) => state.setFreeOffset);
+  const [freeDragging, setFreeDragging] = useState(false);
+  useFlip(cardKey(permanent), ref, { rotation: tapped ? 90 : 0, snap: freeDragging });
   const stage = useStage();
   const setBlockDrag = useMatchUi((state) => state.setBlockDrag);
   // drag a creature onto an attacker to block it; a press without moving stays a click
   // a declared attacker can still be dragged onto a planeswalker or battle, to attack that instead
   const canDrag = !!onBlockDrop && isClickable && (!isAttacking || !!dropTargets);
-  const gesture = useRef<{ startX: number; startY: number; moved: boolean } | null>(null);
+  const gesture = useRef<{ mode: 'block' | 'free'; startX: number; startY: number; baseDx: number; baseDy: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   // a card that leaves mid-drag (the board redrawn, the game over) never hears its pointer go up: drop the line
   useEffect(() => () => {
-    if (gesture.current?.moved) setBlockDrag(null);
+    if (gesture.current?.mode === 'block' && gesture.current.moved) setBlockDrag(null);
     gesture.current = null;
   }, [setBlockDrag]);
 
   function onPointerDown(event: ReactPointerEvent) {
     suppressClick.current = false;
+    const wantsFree = event.button === 1 || (event.button === 0 && (!canDrag || event.shiftKey));
+    if (wantsFree) {
+      event.stopPropagation();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      gesture.current = {
+        mode: 'free',
+        startX: event.clientX,
+        startY: event.clientY,
+        baseDx: freeOffset?.dx ?? 0,
+        baseDy: freeOffset?.dy ?? 0,
+        moved: false,
+      };
+      return;
+    }
     if (!canDrag || event.button !== 0) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    gesture.current = { startX: event.clientX, startY: event.clientY, moved: false };
+    gesture.current = { mode: 'block', startX: event.clientX, startY: event.clientY, baseDx: 0, baseDy: 0, moved: false };
   }
 
   function clearHoverTilt() {
@@ -267,12 +284,22 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
   function onPointerMove(event: ReactPointerEvent) {
     const current = gesture.current;
     if (current) {
-      if (!current.moved && Math.hypot(event.clientX - current.startX, event.clientY - current.startY) / stage.scale > DRAG_THRESHOLD) {
+      const threshold = current.mode === 'free' ? 6 : DRAG_THRESHOLD;
+      if (!current.moved && Math.hypot(event.clientX - current.startX, event.clientY - current.startY) / stage.scale > threshold) {
         current.moved = true;
         clearHoverTilt();
         setZoom(null);
+        if (current.mode === 'free') setFreeDragging(true);
       }
-      if (current.moved) setBlockDrag({ blockerId: id, attackerId: attackerAt(event.clientX, event.clientY, dropTargets ?? attacking, id) });
+      if (current.moved) {
+        if (current.mode === 'free') {
+          const dx = current.baseDx + (event.clientX - current.startX) / stage.scale;
+          const dy = current.baseDy + (event.clientY - current.startY) / stage.scale;
+          setFreeOffset(id, dx, dy);
+        } else {
+          setBlockDrag({ blockerId: id, attackerId: attackerAt(event.clientX, event.clientY, dropTargets ?? attacking, id) });
+        }
+      }
       return;
     }
     // Live pointer-driven 3D foil tilt right on the battlefield mat (zero React re-renders)
@@ -297,11 +324,13 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
   function endDrag(event: ReactPointerEvent, drop: boolean) {
     const current = gesture.current;
     gesture.current = null;
+    setFreeDragging(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     if (!current?.moved) return;
-    setBlockDrag(null);
     // the click that ends a drag is not a click on the card
     suppressClick.current = true;
+    if (current.mode === 'free') return;
+    setBlockDrag(null);
     const attacker = drop ? attackerAt(event.clientX, event.clientY, dropTargets ?? attacking, id) : null;
     if (attacker) onBlockDrop?.(id, attacker);
   }
@@ -318,10 +347,10 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
   const style: CSSProperties = {
     width,
     height,
-    left: left + (tapped ? (height - width) / 2 : 0),
+    left: left + (tapped ? (height - width) / 2 : 0) + (freeOffset?.dx ?? 0),
     // turned in place around its centre, which stays at the slot middle
-    top,
-    zIndex: depth + 1,
+    top: top + (freeOffset?.dy ?? 0),
+    zIndex: (freeDragging ? 90 : freeOffset ? 60 : 1) + depth,
     transform: `translateY(${advance}px) rotate(${tapped ? 90 : 0}deg)`,
     // how high a flier hovers grows with the card, so it reads at every board size
     ['--lift' as string]: `${Math.max(8, Math.round(height * 0.08))}px`,
@@ -342,6 +371,8 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
         fancy && isAttacking ? styles.lifted : '',
         pending === id ? styles.pending : '',
         isSource ? styles.source : '',
+        freeOffset ? styles.freeMoved : '',
+        freeDragging ? styles.freeDragging : '',
       ].join(' ')}
       style={style}
       role={isClickable ? 'button' : undefined}

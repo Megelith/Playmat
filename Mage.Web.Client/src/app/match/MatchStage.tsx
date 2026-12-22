@@ -1,5 +1,5 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { Menu } from 'lucide-react';
+import { Menu, RotateCcw, Swords } from 'lucide-react';
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type { GameSession, GameSessionState } from '../../core/game/gameSession';
@@ -28,7 +28,7 @@ import { pregameChoice } from '../../core/game/pregame';
 import { mixedOffBoardTargets, offBoardTargets } from '../../core/game/offBoardTargets';
 import { NO_OFF_ZONE_HOLD, nextOffZoneHold, offZonePlayables, type OffZoneHold } from '../../core/game/offZonePlayables';
 import { predict, withPredictedAttack, withPrediction } from '../../core/game/prediction';
-import type { CardView, ChatMessage, GameView, PlayerAction, PlayerLook, PlayerView } from '../../protocol/generated/views';
+import type { CardView, ChatMessage, CombatGroupView, GameView, PermanentView, PlayerAction, PlayerLook, PlayerView } from '../../protocol/generated/views';
 import { rosterOf, sleeveFor, SLEEVE_COLORS, useDecks } from '../stores/decks';
 import { EngineBadge } from './EngineBadge';
 import { engineOf } from './engine';
@@ -58,7 +58,7 @@ import { ActiveAutoAnswers, AlwaysAnswerMenu, TriggerOrderOptions } from './Auto
 import { BetweenGames } from './BetweenGames';
 import { Arrows } from './Arrows';
 import { attackerTargetNames, combatArrows, defenderColorMap, stackLeads } from './attackArrows';
-import { buildBoard, cardKey, fitRow, type PermanentGroup, type PlayerBoard } from './boardModel';
+import { buildBoard, isPlaneswalker, cardKey, fitRow, groupUnits, type PermanentGroup, type PlayerBoard } from './boardModel';
 import { CardDetail } from './CardDetail';
 import { Coach } from './Coach';
 import { LessonCoach } from './LessonCoach';
@@ -272,13 +272,17 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   // a new game starts with a clean table
   useEffect(() => () => useMatchUi.setState({ zoom: null, dragging: null, viewer: null, logOpen: false, logScope: 'all', detail: null, sourceHover: null, promptSource: null, hoveredDefender: null, hoveredStackId: null, dieRoll: null }), []);
 
+  const compactBoard = useSettings((settings) => settings.settings.compactBoard);
+  const combatAlign = useMatchUi((ui) => ui.combatAlign);
   // while mapping blockers, unstack front-row creature tokens (or fan large stacks wider) so every blocker/attacker is easy to click or drag (#599)
   const mappingBlockers = interaction.mode === 'declareBlockers'
     || (interaction.mode === 'target' && /attacker to block/i.test(interaction.prompt?.text ?? ''));
+  const hasCombatGroups = (view?.combat?.length ?? 0) > 0;
+  const unstackForCombat = mappingBlockers || (combatAlign && hasCombatGroups && (view?.players?.length ?? 0) <= 2);
   // a click's likely outcome (a land tapped for mana) shows at once; the server's next view replaces it
   const board = useMemo(
-    () => buildBoard(withPrediction(view, prediction), playerId, { unstackCombat: mappingBlockers }),
-    [view, prediction, playerId, mappingBlockers],
+    () => buildBoard(withPrediction(view, prediction), playerId, { unstackCombat: unstackForCombat }),
+    [view, prediction, playerId, unstackForCombat],
   );
   // the dungeons players venture into: the "which room next" panel reads mine, the dungeon pile opens anyone's
   const myDungeon = useMemo(() => playerDungeon(board.me?.player), [board.me?.player]);
@@ -294,6 +298,11 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   );
   // an attacker keeps pointing at the planeswalker or battle it attacked after that left the battlefield (#413)
   const combat = useKeptDefenders(view);
+  const canCombatLineup = !!board.me && board.opponents.length === 1 && (combat?.length ?? 0) > 0;
+  const combatPlan = useMemo(
+    () => (canCombatLineup && combatAlign ? buildCombatLineup(board.me!, board.opponents[0], combat) : null),
+    [canCombatLineup, combatAlign, board.me, board.opponents, combat],
+  );
   const combatNow = useMemo(() => combatArrows(combat), [combat]);
   const { blocking, attacks } = combatNow;
   const defenderColors = useMemo(() => defenderColorMap(view, playerId), [view, playerId]);
@@ -772,6 +781,27 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
           const activeIndex = livingOpponents.indexOf(opponent);
           return activeIndex >= 0 ? { index: activeIndex, count: livingOpponents.length } : null;
         };
+        const lineupSplit = combatPlan && combatPlan.lanes.length > 0
+          ? combatRegionLayout(
+            layout.fieldLeft,
+            layout.fieldWidth,
+            combatPlan.lanes,
+            Math.max(combatPlan.meFront.length, combatPlan.themFront.length),
+            layout.me.frontIdeal,
+            compactBoard,
+          )
+          : null;
+        const hasReserveFront = !!combatPlan && (combatPlan.meFront.length > 0 || combatPlan.themFront.length > 0);
+        const reserveFrontPlace = lineupSplit && hasReserveFront
+          ? { left: lineupSplit.reserveLeft, width: lineupSplit.reserveWidth }
+          : undefined;
+        const hideReserveFront = !!lineupSplit && !hasReserveFront;
+        const myBlockDrop = interaction.mode === 'declareBlockers' && canAct
+          ? onBlockDrop
+          : interaction.mode === 'declareAttackers' && canAct
+            ? attackDrop.onDrop
+            : undefined;
+        const myDropTargets = interaction.mode === 'declareAttackers' ? attackDrop.targets : undefined;
         return (
           <div className={styles.layout} style={{ ['--seam' as string]: `${layout.seam}px`, ['--hand-raise' as string]: `${layout.handRaise}px` }}>
             {/* an opponent's own cloth dyes their half of the table (B295); several opponents dye their columns */}
@@ -808,40 +838,91 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
             {/* under the hand and the controls, over the mat */}
             <Stitch inset={10} radius={22} zIndex={2} />
 
-            {board.opponents.map((opponent, index) => (
-              <OpponentSide
-                key={opponent.player.playerId}
-                board={opponent}
-                index={index}
-                count={board.opponents.length}
-                fieldSlot={fieldSlotOf(opponent, index)}
-                sleeve={theirSleeves.get(opponent.player.playerId!) ?? sleeves.theirs}
-                look={lookOf(opponent.player)}
-                handCount={opponent.player.handCount ?? 0}
-                revealed={control && control.player.playerId === opponent.player.playerId
-                  ? control.hand
-                  : revealedInHand(revealedHands, opponent.player.playerId)}
+            {board.opponents.map((opponent, index) => {
+              const opponentBoard = index === 0 && lineupSplit && combatPlan
+                ? { ...opponent, front: combatPlan.themFront, back: combatPlan.themBack }
+                : opponent;
+              return (
+                <OpponentSide
+                  key={opponent.player.playerId}
+                  board={opponentBoard}
+                  index={index}
+                  count={board.opponents.length}
+                  fieldSlot={fieldSlotOf(opponent, index)}
+                  sleeve={theirSleeves.get(opponent.player.playerId!) ?? sleeves.theirs}
+                  look={lookOf(opponent.player)}
+                  handCount={opponent.player.handCount ?? 0}
+                  revealed={control && control.player.playerId === opponent.player.playerId
+                    ? control.hand
+                    : revealedInHand(revealedHands, opponent.player.playerId)}
+                  clickable={clickable}
+                  selected={interaction.selected}
+                  attacking={attacking}
+                  targeting={targeting}
+                  blocking={blocking}
+                  spreadStacks={unstackForCombat}
+                  onClick={onClick}
+                  onBatchSelect={onBatchSelect}
+                  pending={pending}
+                  deciding={!!opponent.player.hasPriority && interaction.mode === 'waiting'}
+                  layout={layout}
+                  frontPlace={index === 0 ? reserveFrontPlace : undefined}
+                  hideFront={index === 0 ? hideReserveFront : false}
+                  commanders={commanders.get(opponent.player.playerId!) ?? NO_COMMANDERS}
+                  commanderDamage={damageTaken(opponent.player)}
+                  commanderDamageExpanded={cmdrExpanded}
+                  outOfRange={!inRange(view, myId, opponent.player.playerId!)}
+                />
+              );
+            })}
+
+            {lineupSplit && combatPlan && board.me && board.opponents[0] && (
+              <CombatLineup
+                lanes={combatPlan.lanes}
+                left={lineupSplit.combatLeft}
+                width={lineupSplit.combatWidth}
+                themFrontTop={layout.them(0, 1).frontTop}
+                meFrontTop={layout.me.frontTop}
+                frontIdeal={layout.me.frontIdeal}
+                seam={layout.seam}
+                compact={compactBoard}
+                mySleeve={sleeves.mine}
+                theirSleeve={theirSleeves.get(board.opponents[0].player.playerId!) ?? sleeves.theirs}
                 clickable={clickable}
-                selected={interaction.selected}
+                mySelected={chosen}
+                theirSelected={interaction.selected}
                 attacking={attacking}
-                targeting={targeting}
                 blocking={blocking}
-                spreadStacks={mappingBlockers}
+                targeting={targeting}
+                spreadStacks={unstackForCombat}
                 onClick={onClick}
                 onBatchSelect={onBatchSelect}
                 pending={pending}
-                deciding={!!opponent.player.hasPriority && interaction.mode === 'waiting'}
-                layout={layout}
-                commanders={commanders.get(opponent.player.playerId!) ?? NO_COMMANDERS}
-                commanderDamage={damageTaken(opponent.player)}
-                commanderDamageExpanded={cmdrExpanded}
-                outOfRange={!inRange(view, myId, opponent.player.playerId!)}
+                onBlockDrop={myBlockDrop}
+                dropTargets={myDropTargets}
               />
-            ))}
+            )}
 
             {board.me && (
               <>
-                <Battlefield board={board.me} sleeve={sleeves.mine} clickable={clickable} selected={chosen} attacking={attacking} blocking={blocking} targeting={targeting} spreadStacks={mappingBlockers} onClick={onClick} onBatchSelect={onBatchSelect} pending={pending} onBlockDrop={interaction.mode === 'declareBlockers' && canAct ? onBlockDrop : interaction.mode === 'declareAttackers' && canAct ? attackDrop.onDrop : undefined} dropTargets={interaction.mode === 'declareAttackers' ? attackDrop.targets : undefined} place={layout.me} />
+                <Battlefield
+                  board={lineupSplit && combatPlan ? { ...board.me, front: combatPlan.meFront, back: combatPlan.meBack } : board.me}
+                  sleeve={sleeves.mine}
+                  clickable={clickable}
+                  selected={chosen}
+                  attacking={attacking}
+                  blocking={blocking}
+                  targeting={targeting}
+                  spreadStacks={unstackForCombat}
+                  onClick={onClick}
+                  onBatchSelect={onBatchSelect}
+                  pending={pending}
+                  onBlockDrop={myBlockDrop}
+                  dropTargets={myDropTargets}
+                  place={layout.me}
+                  frontPlace={reserveFrontPlace}
+                  hideFront={hideReserveFront}
+                />
                 <div ref={plateRef} className={styles.myPlate} style={layout.myPlate}>
                   <PlayerPlate
                     player={board.me.player}
@@ -1010,6 +1091,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
             )}
             {mode === 'play' && <WatcherCount watchers={watchers} className={styles.watchers} />}
             <EngineBadge gameId={state.gameId} view={view} showNotice={mode === 'play' && !state.gameOver} />
+            {!state.gameOver && <CombatControls gameId={state.gameId} canCombatLineup={canCombatLineup} />}
             <GameMenu
               gameId={state.gameId}
               currentTurn={view?.turn}
@@ -1161,22 +1243,320 @@ function ActiveBoardFrame({ place }: { place: RowsPlacement }) {
 }
 
 /** One player's two rows of permanents. A crowded row shrinks its cards, then wraps, then overlaps them: never past its box. */
-const Battlefield = memo(function Battlefield({ board, place, ...row }: RowProps & {
+interface CombatLane {
+  key: string;
+  topGroups: PermanentGroup[];
+  bottomGroups: PermanentGroup[];
+  blocked: boolean;
+}
+
+interface CombatLineupPlan {
+  lanes: CombatLane[];
+  meFront: PermanentGroup[];
+  meBack: PermanentGroup[];
+  themFront: PermanentGroup[];
+  themBack: PermanentGroup[];
+}
+
+function splitCombatGroups(
+  groups: PermanentGroup[],
+  isMe: boolean,
+  combatIds: ReadonlySet<string>,
+  byId: Map<string, { isMe: boolean; group: PermanentGroup }>,
+): PermanentGroup[] {
+  const remaining: PermanentGroup[] = [];
+  for (const group of groups) {
+    if (group.members.length <= 1) {
+      const id = group.lead.id;
+      if (id && combatIds.has(id)) {
+        byId.set(id, { isMe, group });
+      } else {
+        remaining.push(group);
+      }
+      continue;
+    }
+    const kept: PermanentView[] = [];
+    for (const member of group.members) {
+      if (member.id && combatIds.has(member.id)) {
+        byId.set(member.id, {
+          isMe,
+          group: {
+            key: cardKey(member),
+            lead: member,
+            members: [member],
+            attachments: member === group.lead ? group.attachments : [],
+          },
+        });
+      } else {
+        kept.push(member);
+      }
+    }
+    if (kept.length > 0) {
+      remaining.push({
+        key: cardKey(kept[0]),
+        lead: kept[0],
+        members: kept,
+        attachments: kept[0] === group.lead ? group.attachments : [],
+      });
+    }
+  }
+  return remaining;
+}
+
+function buildCombatLineup(
+  me: PlayerBoard,
+  them: PlayerBoard,
+  combat: readonly CombatGroupView[] | undefined,
+): CombatLineupPlan | null {
+  if (!combat || combat.length === 0) return null;
+  const combatIds = new Set<string>();
+  for (const group of combat) {
+    for (const id of Object.keys(group.attackers ?? {})) combatIds.add(id);
+    for (const id of Object.keys(group.blockers ?? {})) combatIds.add(id);
+  }
+  if (combatIds.size === 0) return null;
+
+  const byId = new Map<string, { isMe: boolean; group: PermanentGroup }>();
+  const meFront = splitCombatGroups(me.front, true, combatIds, byId);
+  const meBack = splitCombatGroups(me.back, true, combatIds, byId);
+  const themFront = splitCombatGroups(them.front, false, combatIds, byId);
+  const themBack = splitCombatGroups(them.back, false, combatIds, byId);
+
+  const placed = new Set<string>();
+  const lanes: CombatLane[] = [];
+  for (const group of combat) {
+    const attackerIds = Object.keys(group.attackers ?? {});
+    const blockerIds = Object.keys(group.blockers ?? {});
+    const topGroups: PermanentGroup[] = [];
+    const bottomGroups: PermanentGroup[] = [];
+    for (const id of [...attackerIds, ...blockerIds]) {
+      if (placed.has(id)) continue;
+      const entry = byId.get(id);
+      if (!entry) continue;
+      placed.add(id);
+      (entry.isMe ? bottomGroups : topGroups).push(entry.group);
+    }
+    if (topGroups.length === 0 && bottomGroups.length === 0) continue;
+    lanes.push({
+      key: [...attackerIds, ...blockerIds].join('|') || String(lanes.length),
+      topGroups,
+      bottomGroups,
+      blocked: Boolean(group.isBlocked) || blockerIds.length > 0,
+    });
+  }
+  if (lanes.length === 0) return null;
+  return { lanes, meFront, meBack, themFront, themBack };
+}
+
+function laneUnits(lane: CombatLane, spread: boolean): number {
+  const sideWidth = (groups: PermanentGroup[]) =>
+    groups.reduce((sum, g, idx) => sum + groupUnits(g, spread).width + (idx > 0 ? 0.06 : 0), 0);
+  return Math.max(sideWidth(lane.topGroups), sideWidth(lane.bottomGroups), 1);
+}
+
+function combatRegionLayout(
+  fieldLeft: number,
+  fieldWidth: number,
+  lanes: CombatLane[],
+  maxReserveCount: number,
+  frontIdeal: number,
+  compact: boolean,
+): { combatLeft: number; combatWidth: number; reserveLeft: number; reserveWidth: number } {
+  if (maxReserveCount === 0) {
+    return { combatLeft: fieldLeft, combatWidth: fieldWidth, reserveLeft: fieldLeft + fieldWidth, reserveWidth: 0 };
+  }
+  const ideal = compact ? Math.round(frontIdeal * COMPACT_SCALE) : frontIdeal;
+  const gap = 14;
+  const combatSlots = lanes.reduce((sum, lane) => sum + Math.max(lane.topGroups.length, lane.bottomGroups.length, 1), 0);
+  const neededCombat = combatSlots * (ideal * 0.92 + 8) + lanes.length * 20;
+  const minReserve = Math.min(Math.round(fieldWidth * 0.28), Math.max(150, ideal + 28));
+  const maxReserve = Math.round(fieldWidth * 0.42);
+  const neededReserve = Math.min(maxReserve, Math.max(minReserve, Math.round(maxReserveCount * (ideal * 0.68 + 8) + 28)));
+  const combatWidth = Math.max(
+    Math.round(fieldWidth * 0.56),
+    Math.min(fieldWidth - neededReserve - gap, Math.max(Math.round(fieldWidth * 0.58), Math.round(neededCombat))),
+  );
+  const reserveLeft = fieldLeft + combatWidth + gap;
+  const reserveWidth = Math.max(120, fieldLeft + fieldWidth - reserveLeft);
+  return { combatLeft: fieldLeft, combatWidth, reserveLeft, reserveWidth };
+}
+
+function CombatLineup({
+  lanes,
+  left,
+  width,
+  themFrontTop,
+  meFrontTop,
+  frontIdeal,
+  seam,
+  compact,
+  mySleeve,
+  theirSleeve,
+  clickable,
+  mySelected,
+  theirSelected,
+  attacking,
+  blocking,
+  targeting,
+  spreadStacks,
+  onClick,
+  onBatchSelect,
+  pending,
+  onBlockDrop,
+  dropTargets,
+}: {
+  lanes: CombatLane[];
+  left: number;
+  width: number;
+  themFrontTop: number;
+  meFrontTop: number;
+  frontIdeal: number;
+  seam: number;
+  compact: boolean;
+  mySleeve: string;
+  theirSleeve: string;
+  clickable: ReadonlySet<string>;
+  mySelected: ReadonlySet<string>;
+  theirSelected: ReadonlySet<string>;
+  attacking: ReadonlySet<string>;
+  blocking: ReadonlySet<string>;
+  targeting: boolean;
+  spreadStacks: boolean;
+  onClick(id: string): void;
+  onBatchSelect?(ids: readonly string[]): void;
+  pending: string | null;
+  onBlockDrop?(blockerId: string, attackerId: string): boolean;
+  dropTargets?: ReadonlySet<string>;
+}) {
+  const top = themFrontTop;
+  const bottom = meFrontTop + frontIdeal * CARD_RATIO;
+  const totalHeight = Math.max(200, Math.round(bottom - top));
+  const seamOffset = Math.max(90, Math.min(totalHeight - 90, Math.round(seam - top)));
+  const topHalfH = seamOffset - 4;
+  const bottomHalfH = totalHeight - seamOffset - 4;
+  const maxSideH = Math.min(topHalfH, bottomHalfH);
+  const seamPad = Math.round(maxSideH * 0.12);
+
+  const ideal = compact ? Math.round(frontIdeal * COMPACT_SCALE) : frontIdeal;
+  const laneGap = lanes.length > 6 ? 6 : 10;
+  const lanePadX = lanes.length > 6 ? 6 : 10;
+  const fixedPx = lanes.length * lanePadX * 2 + Math.max(0, lanes.length - 1) * laneGap + 16;
+  const totalUnits = lanes.reduce((sum, lane) => sum + laneUnits(lane, spreadStacks), 0);
+  const availW = Math.max(100, width - fixedPx);
+  const widthBound = Math.floor(availW / Math.max(1, totalUnits));
+
+  let maxHUnits = CARD_RATIO;
+  for (const lane of lanes) {
+    for (const group of [...lane.topGroups, ...lane.bottomGroups]) {
+      maxHUnits = Math.max(maxHUnits, groupUnits(group, spreadStacks).height);
+    }
+  }
+  const heightBound = Math.floor((maxSideH - seamPad - 6) / maxHUnits);
+  const cardWidth = Math.max(54, Math.min(ideal, widthBound, heightBound));
+  const needsScroll = totalUnits * cardWidth + fixedPx > width;
+  const cardGap = Math.max(4, Math.round(cardWidth * 0.06));
+
+  return (
+    <div
+      className={[styles.combatArena, needsScroll ? styles.combatArenaScroll : ''].join(' ')}
+      style={{ left, top, width, height: totalHeight, columnGap: laneGap }}
+      aria-label="Combat lineup"
+    >
+      {lanes.map((lane) => (
+        <div
+          key={lane.key}
+          className={[styles.combatLane, lane.blocked ? styles.combatLaneBlocked : styles.combatLaneUnblocked].join(' ')}
+          style={{ paddingLeft: lanePadX, paddingRight: lanePadX }}
+        >
+          <div
+            className={styles.combatHalfTop}
+            style={{ height: topHalfH, paddingBottom: seamPad, columnGap: cardGap }}
+          >
+            {lane.topGroups.map((group) => (
+              <PermanentStack
+                key={group.key}
+                group={group}
+                width={cardWidth}
+                sleeve={theirSleeve}
+                clickable={clickable}
+                selected={theirSelected}
+                attacking={attacking}
+                blocking={blocking}
+                forward={1}
+                targeting={targeting}
+                spreadStacks={spreadStacks}
+                onClick={onClick}
+                onBatchSelect={onBatchSelect}
+                pending={pending}
+              />
+            ))}
+            {lane.topGroups.length === 0 && (
+              <span className={styles.combatEmptySlot}>{lane.blocked ? 'Blocked' : 'Unblocked'}</span>
+            )}
+          </div>
+          <div
+            className={styles.combatHalfBottom}
+            style={{ height: bottomHalfH, marginTop: 8, paddingTop: seamPad, columnGap: cardGap }}
+          >
+            {lane.bottomGroups.map((group) => (
+              <PermanentStack
+                key={group.key}
+                group={group}
+                width={cardWidth}
+                sleeve={mySleeve}
+                clickable={clickable}
+                selected={mySelected}
+                attacking={attacking}
+                blocking={blocking}
+                forward={-1}
+                targeting={targeting}
+                spreadStacks={spreadStacks}
+                onClick={onClick}
+                onBatchSelect={onBatchSelect}
+                pending={pending}
+                onBlockDrop={onBlockDrop}
+                dropTargets={dropTargets}
+              />
+            ))}
+            {lane.bottomGroups.length === 0 && (
+              <span className={styles.combatEmptySlot}>{lane.blocked ? 'Blocked' : 'Unblocked'}</span>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const Battlefield = memo(function Battlefield({ board, place, frontPlace, hideFront, ...row }: RowProps & {
   board: PlayerBoard;
   place: RowsPlacement;
+  frontPlace?: { left: number; width: number };
+  hideFront?: boolean;
 }) {
   const forward = board.isMe ? -1 : 1;
   const { left, width } = place;
+  const frontLeft = frontPlace?.left ?? left;
+  const frontWidth = frontPlace?.width ?? width;
   return (
     <>
       {board.player.isActive && <ActiveBoardFrame place={place} />}
-      <Row groups={board.front} left={left} width={width} top={place.frontTop} ideal={place.frontIdeal} min={58} forward={forward} label="Creatures" flip={!board.isMe} {...row} />
+      {!hideFront && (
+        <Row groups={board.front} left={frontLeft} width={frontWidth} top={place.frontTop} ideal={place.frontIdeal} min={58} forward={forward} label={frontLabel(board.front)} splitWalkers flip={!board.isMe} {...row} />
+      )}
       <Row groups={board.back} left={left} width={width} top={place.backTop} ideal={place.backIdeal} min={50} forward={forward} label="Lands & permanents" flip={!board.isMe} {...row} spreadStacks={false} />
     </>
   );
 });
 
-function Row({ groups, left, width, top, ideal, min, forward, label, flip, ...rest }: RowProps & {
+function frontLabel(groups: PermanentGroup[]): string {
+  const hasWalker = groups.some((group) => isPlaneswalker(group.lead));
+  if (!hasWalker) return 'Creatures';
+  const hasOther = groups.some((group) => !isPlaneswalker(group.lead));
+  return hasOther ? 'Creatures · Planeswalkers' : 'Planeswalkers';
+}
+
+function Row({ groups, left, width, top, ideal, min, forward, label, splitWalkers, flip, ...rest }: RowProps & {
   groups: PermanentGroup[];
   left: number;
   width: number;
@@ -1186,6 +1566,8 @@ function Row({ groups, left, width, top, ideal, min, forward, label, flip, ...re
   forward: 1 | -1;
   /** printed into the zone outline */
   label: string;
+  /** draw a subtle separator before planeswalkers */
+  splitWalkers?: boolean;
   /** the opponent's zones read from their side: label at the top edge */
   flip: boolean;
 }) {
@@ -1204,18 +1586,22 @@ function Row({ groups, left, width, top, ideal, min, forward, label, flip, ...re
       style={{ left, top, width, height, columnGap: overlap ? 0 : fit.gap, ['--overlap' as string]: overlap ? `${fit.gap}px` : undefined }}
       data-label={label}
     >
-      {groups.map((group, index) => (
-        <Fragment key={group.key}>
-          {breaks.has(index) && <i className={styles.lineBreak} style={{ height: fit.lineGap }} aria-hidden="true" />}
-          <PermanentStack group={group} width={fit.cardWidth} forward={forward} {...rest} />
-        </Fragment>
-      ))}
+      {groups.map((group, index) => {
+        const walkerBreak = splitWalkers && !overlap && index > 0 && !breaks.has(index) && !isPlaneswalker(groups[index - 1].lead) && isPlaneswalker(group.lead);
+        return (
+          <Fragment key={group.key}>
+            {breaks.has(index) && <i className={styles.lineBreak} style={{ height: fit.lineGap }} aria-hidden="true" />}
+            {walkerBreak && <i className={styles.walkerDivider} style={{ height: Math.round(fit.cardWidth * 0.95) }} aria-hidden="true" />}
+            <PermanentStack group={group} width={fit.cardWidth} forward={forward} {...rest} />
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
 
 /** An opponent's half: their rows mirrored above the seam, their seat, piles and hidden hand. */
-function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revealed, deciding, layout, commanders, commanderDamage, commanderDamageExpanded, outOfRange, look, ...row }: RowProps & {
+function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revealed, deciding, layout, frontPlace, hideFront, commanders, commanderDamage, commanderDamageExpanded, outOfRange, look, ...row }: RowProps & {
   layout: MatchLayout;
   look: PlayerLook | undefined;
   board: PlayerBoard;
@@ -1223,6 +1609,8 @@ function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revea
   count: number;
   /** active battlefield column slot (null when an eliminated multiplayer opponent is collapsed off the board) */
   fieldSlot: { index: number; count: number } | null;
+  frontPlace?: { left: number; width: number };
+  hideFront?: boolean;
   handCount: number;
   /** cards revealed from this hand and still in it */
   revealed: CardView[];
@@ -1244,7 +1632,7 @@ function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revea
     : layout.theirPlate(index, count);
   return (
     <>
-      {place && <Battlefield board={board} sleeve={sleeve} place={place} {...row} />}
+      {place && <Battlefield board={board} sleeve={sleeve} place={place} frontPlace={frontPlace} hideFront={hideFront} {...row} />}
       {plateStyle && (
         <div className={[styles.theirPlate, count > 1 ? styles.seat : '', look?.pet && count === 1 ? styles.withPet : ''].join(' ')} style={plateStyle}>
           <PlayerPlate
@@ -1376,6 +1764,47 @@ const CONFIRM = {
     action: 'Take it back',
   },
 } as const;
+
+function CombatControls({ gameId, canCombatLineup }: { gameId: string; canCombatLineup: boolean }) {
+  const combatAlign = useMatchUi((state) => state.combatAlign);
+  const setCombatAlign = useMatchUi((state) => state.setCombatAlign);
+  const movedCount = useMatchUi((state) => Object.keys(state.freeOffsets).length);
+  const resetFreeOffsets = useMatchUi((state) => state.resetFreeOffsets);
+
+  useEffect(() => () => {
+    useMatchUi.getState().resetFreeOffsets();
+  }, [gameId]);
+
+  if (!canCombatLineup && movedCount === 0) return null;
+
+  return (
+    <div className={styles.arrangeBar}>
+      {canCombatLineup && (
+        <button
+          type="button"
+          className={[styles.arrangeBtn, combatAlign ? styles.arrangeBtnOn : ''].join(' ')}
+          aria-pressed={combatAlign}
+          title="Line up attackers and their blockers face-to-face across the center seam"
+          onClick={() => setCombatAlign(!combatAlign)}
+        >
+          <Swords size={15} aria-hidden="true" />
+          <span>{combatAlign ? 'Combat lineup: On' : 'Combat lineup: Off'}</span>
+        </button>
+      )}
+      {movedCount > 0 && (
+        <button
+          type="button"
+          className={styles.arrangeBtn}
+          title="Reset all dragged cards back to their battlefield zones"
+          onClick={resetFreeOffsets}
+        >
+          <RotateCcw size={15} aria-hidden="true" />
+          <span>Reset cards ({movedCount})</span>
+        </button>
+      )}
+    </div>
+  );
+}
 
 function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo, careerAssists, vsAi, onSaved, canConcede, onConcede, onLeave, rollback }: {
   gameId: string;

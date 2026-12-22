@@ -102,3 +102,29 @@ describe('player counts', () => {
     expect(eliminationRounds(8)).toBe(3);
   });
 });
+
+
+describe('block / mixed pack drafts', () => {
+  test('uses per-pack sets for block source while keeping Booster Draft Swiss', () => {
+    const plan = planEvent(
+      {
+        kind: 'draft',
+        swiss: true,
+        source: 'block',
+        players: 8,
+        setCode: 'RAV',
+        packs: ['RAV', 'GPT', 'DIS'],
+        pool: [],
+        cubeName: '',
+        constructionMinutes: 15,
+        timing: 'REGULAR',
+      },
+      [{ name: 'Booster Draft Swiss', limited: true, draft: true, numBoosters: 3, minPlayers: 4, maxPlayers: 16 }],
+    );
+    expect(typeof plan).toBe('object');
+    if (typeof plan !== 'string') {
+      expect(plan.tournamentType).toBe('Booster Draft Swiss');
+      expect(plan.limitedOptions.sets).toEqual(['RAV', 'GPT', 'DIS']);
+    }
+  });
+});

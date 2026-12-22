@@ -96,20 +96,23 @@ export function Arrows({ sourceId, targetIds, targetLabels, live, attacks, leads
   const hoveredDefender = useMatchUi((state) => state.hoveredDefender);
   // a creature dragged toward an attacker to block it: a live line that snaps to the attacker under the pointer
   const blockDrag = useMatchUi((state) => state.blockDrag);
+  const layoutTick = useMatchUi((state) => state.layoutTick);
+  const hasFreeOffsets = useMatchUi((state) => Object.keys(state.freeOffsets).length > 0);
 
   const targetKey = targetIds.join(',') + '|' + attacks.map((link) => link.join('>')).join(',');
-  // positions change as cards fly in; re-measure for a moment after changes
+  // positions change as cards fly in or when free-moved/re-docked; re-measure live
   useEffect(() => {
     let frames = 0;
     let handle = 0;
+    const maxFrames = hasFreeOffsets && layoutTick > 0 ? 2 : 40;
     const loop = () => {
       setTick((value) => value + 1);
-      if (++frames < 40) handle = requestAnimationFrame(loop);
+      if (++frames < maxFrames) handle = requestAnimationFrame(loop);
     };
     handle = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(handle);
     // a resized window moves everything: measure again
-  }, [sourceId, targetKey, stage.scale, stage.width, stage.height]);
+  }, [sourceId, targetKey, stage.scale, stage.width, stage.height, layoutTick, hasFreeOffsets]);
 
   // the backstop for a drag whose card never heard the release: any release, or leaving the window, ends the line
   const lineHeld = !!blockDrag;
