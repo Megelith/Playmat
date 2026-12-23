@@ -82,7 +82,7 @@ permissions:
   packages: write
 
 env:
-  REGISTRY: ghcr.io/arcanite24
+  REGISTRY: ghcr.io/megelith
 
 jobs:
   meta:
