@@ -119,6 +119,9 @@ public final class StarTrek extends ExpansionSet {
         cards.add(new SetCardInfo("Daniels, Temporal Agent", 232, Rarity.UNCOMMON, mage.cards.d.DanielsTemporalAgent.class));
         cards.add(new SetCardInfo("Data, New Life", 52, Rarity.UNCOMMON, mage.cards.d.DataNewLife.class));
         cards.add(new SetCardInfo("Dathon and Picard at El-Adrel", 192, Rarity.COMMON, mage.cards.d.DathonAndPicardAtElAdrel.class));
+        cards.add(new SetCardInfo("Dathon, His Heart Open", 233, Rarity.RARE, mage.cards.d.DathonHisHeartOpen.class, NON_FULL_USE_VARIOUS));
+        cards.add(new SetCardInfo("Dathon, His Heart Open", 388, Rarity.RARE, mage.cards.d.DathonHisHeartOpen.class, NON_FULL_USE_VARIOUS));
+        cards.add(new SetCardInfo("Dathon, His Heart Open", 522, Rarity.RARE, mage.cards.d.DathonHisHeartOpen.class, NON_FULL_USE_VARIOUS));
         cards.add(new SetCardInfo("David and Carol Marcus, Creators", 193, Rarity.UNCOMMON, mage.cards.d.DavidAndCarolMarcusCreators.class, NON_FULL_USE_VARIOUS));
         cards.add(new SetCardInfo("David and Carol Marcus, Creators", 420, Rarity.UNCOMMON, mage.cards.d.DavidAndCarolMarcusCreators.class, NON_FULL_USE_VARIOUS));
         cards.add(new SetCardInfo("David and Carol Marcus, Creators", 544, Rarity.UNCOMMON, mage.cards.d.DavidAndCarolMarcusCreators.class, NON_FULL_USE_VARIOUS));
@@ -424,6 +427,7 @@ public final class StarTrek extends ExpansionSet {
         cards.add(new SetCardInfo("The Duras Sisters", 442, Rarity.UNCOMMON, mage.cards.t.TheDurasSisters.class, NON_FULL_USE_VARIOUS));
         cards.add(new SetCardInfo("The Holodeck", 265, Rarity.RARE, mage.cards.t.TheHolodeck.class, NON_FULL_USE_VARIOUS));
         cards.add(new SetCardInfo("The Holodeck", 346, Rarity.RARE, mage.cards.t.TheHolodeck.class, NON_FULL_USE_VARIOUS));
+        cards.add(new SetCardInfo("The Wrath of Khan", 181, Rarity.RARE, mage.cards.t.TheWrathOfKhan.class));
         cards.add(new SetCardInfo("The Naked Time", 159, Rarity.UNCOMMON, mage.cards.t.TheNakedTime.class));
         cards.add(new SetCardInfo("The Traveler", 254, Rarity.UNCOMMON, mage.cards.t.TheTraveler.class));
         cards.add(new SetCardInfo("The Unicomplex", 304, Rarity.RARE, mage.cards.t.TheUnicomplex.class, NON_FULL_USE_VARIOUS));
