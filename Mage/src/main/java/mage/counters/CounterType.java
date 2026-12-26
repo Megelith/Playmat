@@ -164,6 +164,7 @@ public enum CounterType {
     NEST("nest"),
     NET("net"),
     NIGHT("night"),
+    ODOR("odor"),
     OIL("oil"),
     OMEN("omen"),
     ORE("ore"),
