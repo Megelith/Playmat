@@ -25,12 +25,13 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     let mut prevented = false;
     for k in 1..seats {
         let p = (you + k) % seats;
-        if game.player(p).lost || !can_pay(game, p, &cost) {
+        if game.player(p).lost {
             continue;
         }
         if !choose_use(game, d, p, &message)? {
             continue;
         }
+        let before = game.clone();
         let paid = pay_mana(game, d, p, &cost);
         if d.stopped() {
             return None;
@@ -42,6 +43,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
             prevented = true;
             break;
         }
+        *game = before;
     }
     if prevented || !cx.source_on_battlefield(game) {
         return Some(());

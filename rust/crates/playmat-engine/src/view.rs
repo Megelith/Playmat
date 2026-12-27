@@ -760,6 +760,12 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
         set_printing(&mut v, set, number, image);
     }
     if let Value::Object(m) = &mut v {
+        if game_object && o.zone == Zone::Battlefield {
+            let name = game.name(id);
+            for key in ["name", "displayName", "displayFullName"] {
+                m.insert(key.into(), json!(name));
+            }
+        }
         m.insert("id".into(), json!(r));
         m.entry("cardId").or_insert_with(|| json!(r));
         let mut hints = if game_object { hint_lines(game, id) } else { Vec::new() };
@@ -1130,8 +1136,10 @@ fn ability_rule(a: &crate::card::AbilityDef) -> Option<String> {
             A::ShadowAbility => "Shadow",
             A::HorsemanshipAbility => "Horsemanship",
             A::SpaceflightAbility => "Spaceflight",
+            A::CanBlockSpaceflightAbility => "Can block creatures with spaceflight",
+            A::ProtectionFromChosenPlayerAbility { .. } => "Protection from the chosen player",
             A::SplitSecondAbility => "Split second",
-            A::PartnerAbility => "Partner",
+            A::PartnerAbility { .. } => "Partner",
             A::FlankingAbility => "Flanking",
             A::DefenderAbility => "Defender",
             A::MenaceAbility => "Menace",
@@ -1139,9 +1147,21 @@ fn ability_rule(a: &crate::card::AbilityDef) -> Option<String> {
             A::ShroudAbility => "Shroud",
             A::IndestructibleAbility => "Indestructible",
             A::FlashAbility => "Flash",
+            A::EnchantAbility => "Enchant creature",
             A::WardAbility { rule, .. }
             | A::CascadeAbility { rule }
             | A::ColoredManaAbility { rule, .. }
+            | A::HandManaAbility { rule, .. }
+            | A::GraveyardAnyColorManaAbility { rule, .. }
+            | A::ExhaustManaAbility { rule, .. }
+            | A::ManaAbilityWithRider { rule, .. }
+            | A::ChancellorRevealAbility { rule, .. }
+            | A::OfferingAbility { rule, .. }
+            | A::WaterbendAbility { rule, .. }
+            | A::AttachableToRestrictedAbility { rule, .. }
+            | A::RulebreakerAbility { rule }
+            | A::CommanderChooseColorAbility { rule }
+            | A::LicidEndAbility { rule, .. }
             | A::SimpleActivatedAbility { rule, .. }
             | A::GiveManaAbilityAndCastSourceAbility { rule, .. }
             | A::EntwineAbility { rule, .. }
@@ -1169,6 +1189,16 @@ fn ability_rule(a: &crate::card::AbilityDef) -> Option<String> {
                     return Some(upper_first(rule));
                 }
                 return (!cost.is_empty()).then(|| format!("Buyback {}", cost));
+            }
+            A::SkipExtraTurnsAbility { only_opponents, rule } => {
+                if !rule.is_empty() {
+                    return Some(rule.clone());
+                }
+                if *only_opponents {
+                    "If an opponent would begin an extra turn, that player skips that turn instead."
+                } else {
+                    "If a player would begin an extra turn, that player skips that turn instead."
+                }
             }
             _ => return None,
         }
@@ -1224,7 +1254,11 @@ fn land_frame(game: &Game, id: ObjId, m: &mut Map<String, Value>) {
         let def = if left { printed(&o.def.name).unwrap_or_else(|| o.def.clone()) } else { o.def.clone() };
         for a in &def.abilities {
             match a {
-                crate::card::AbilityDef::ColoredManaAbility { color, .. } => makes[color.index()] = true,
+                crate::card::AbilityDef::ColoredManaAbility { color, .. }
+                | crate::card::AbilityDef::HandManaAbility { color, .. } => makes[color.index()] = true,
+                crate::card::AbilityDef::ManaAbilityWithRider { color: Some(color), .. } => {
+                    makes[color.index()] = true;
+                }
                 crate::card::AbilityDef::NykthosShrineToNyxManaAbility { .. } => {
                     for c in crate::card::Color::ALL {
                         makes[c.index()] |= crate::rules::devotion(game, o.controller, c) > 0;
@@ -1283,7 +1317,7 @@ fn changed_rules(game: &Game, id: ObjId, rules: &mut Vec<Value>) {
             if !p.abilities.contains(a) {
                 if let Some(mut r) = ability_rule(a) {
                     if let Some(&(_, att, _)) = o.granted_attachments.iter().find(|(i, _, _)| *i == k) {
-                        r = r.replace("{attached}", game.obj(att).name());
+                        r = r.replace("{attached}", &game.name(att));
                     }
                     if !rules.iter().any(|x| x.as_str() == Some(&r)) {
                         rules.push(Value::String(r));
@@ -1680,7 +1714,7 @@ fn stack_view(game: &Game, names: &[&str]) -> Value {
             let mut v: Value = serde_json::from_str(STACK_ABILITY).unwrap_or_default();
             let def = game.item_def(item);
             let ability = item.ability.and_then(|(k, _)| def.abilities.get(k));
-            let rule = item_rule(game, item).replace("{this}", &o.def.name);
+            let rule = item_rule(game, item).replace("{this}", &game.name(item.card));
             let triggered = item.delayed.is_some() || ability.is_some_and(|a| a.triggered().is_some());
             let kind = if o.token { "ABILITY_STACK_FROM_TOKEN" } else { "ABILITY_STACK_FROM_CARD" };
             // (the decision log places a spell on the stack, not an ability's source; a token gone is nowhere)
@@ -1837,6 +1871,23 @@ pub(crate) fn tooltip_color(colors: &[crate::card::Color]) -> &'static str {
 
 /// Every mode's text of a modal spell or ability on the stack, by mode (empty: no texts known)
 pub fn mode_texts(game: &Game, item: &crate::state::StackItem) -> Vec<String> {
+    if !item.delayed_modes.is_empty() {
+        return item.delayed_modes.iter().map(|(s, _)| s.clone()).collect();
+    }
+    if let Some(rm) = &item.reflexive_modes {
+        let o = game.obj(item.card);
+        let name = o.printed_def.as_ref().map_or(&o.def.name, |p| &p.name);
+        if let Some(arr) = item
+            .ability
+            .and_then(|(k, _)| templates().get(&format!("modes:{}", name))?.get(k.to_string())?.as_array().cloned())
+        {
+            let texts: Vec<String> = arr.iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            if texts.len() == rm.0.len() {
+                return texts;
+            }
+        }
+        return (0..rm.0.len()).map(|i| format!("Mode {}", i + 1)).collect();
+    }
     let o = game.obj(item.card);
     let name = o.printed_def.as_ref().map_or(&o.def.name, |p| &p.name);
     let k = item.ability.map(|(k, _)| k).or_else(|| {
@@ -1968,6 +2019,7 @@ fn permanent_icons(game: &Game, id: ObjId) -> Vec<Value> {
 fn x_cost(costs: &[crate::card::CostDef]) -> bool {
     costs.iter().any(|c| match c {
         crate::card::CostDef::ManaCost { cost } => cost.contains("{X}"),
+        crate::card::CostDef::ColoredXCost { .. } => true,
         crate::card::CostDef::SacrificeXTargetCost { .. } => true,
         _ => false,
     })

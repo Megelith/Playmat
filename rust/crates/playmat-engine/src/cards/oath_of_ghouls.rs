@@ -11,13 +11,8 @@ fn apply(game: &mut Game, d: &mut dyn Decider, _cx: &EffectCx) -> Option<()> {
     let Some(active) = game.active else {
         return Some(());
     };
-    let creatures: Vec<ObjId> = game
-        .player(active)
-        .graveyard
-        .iter()
-        .copied()
-        .filter(|&c| game.has_type(c, CardType::Creature))
-        .collect();
+    let creatures: Vec<ObjId> =
+        game.player(active).graveyard.iter().copied().filter(|&c| game.has_type(c, CardType::Creature)).collect();
     if creatures.is_empty() {
         return Some(());
     }

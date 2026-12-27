@@ -20,7 +20,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     if count < 1 {
         return Some(());
     }
-    let chosen = choose_cards(game, d, you, &all, &all, count, count, "the first creature you choose gets +0/+0")?;
+    let chosen = choose_cards(game, d, you, &all, &all, count, count, &item_rule(game, cx.item))?;
     for (idx, id) in chosen.into_iter().enumerate() {
         let b = idx as i32;
         if b > 0 && game.obj(id).zone == Zone::Battlefield {

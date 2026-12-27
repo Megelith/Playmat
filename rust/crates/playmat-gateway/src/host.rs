@@ -6,13 +6,20 @@
 //! gateway passes Java the game's line (`hostGameTurn`), which its saves keep. At the end the gateway tells Java
 //! (`hostGameEnded`), which ends the game and carries on with the table.
 
-use playmat_engine::card::CardDb;
+use playmat_engine::card::{CardDb, CardType};
+use playmat_engine::decide::{Answer, Decider, Query};
+use playmat_engine::rng::JavaRandom;
+use playmat_engine::rules;
+use playmat_engine::state::{CommanderRules, Game, MultiplayerAttackOption, Seat, Step, Zone};
 use playmat_host::{AiEvalInbox, Call, Event, HostedGame, SeatStart, Start, Timer};
+use playmat_platform::solo::{HostRuntime, SimGameRequest, SimGameResult};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
@@ -43,6 +50,8 @@ pub struct Hosted {
     watchers: Mutex<Vec<(Subscriber, String)>>,
     /// the last board as spectators see it, for one who starts watching
     watched: Mutex<Option<Value>>,
+    /// latest raw `gameView` per seat, used by `gamePuzzleExport` to snapshot live boards
+    latest_views: Mutex<HashMap<usize, Value>>,
     /// the seat spectators see the board as (the first human's), and its player id, whose draws they don't see
     watch: usize,
     human: String,
@@ -99,6 +108,15 @@ impl Hosted {
     /// when it's the seat they watch
     fn forward(&self, game_id: &str, e: &Event) {
         let json = e.json();
+        if let Some(seat) = e.to {
+            let raw_view = match e.method.as_str() {
+                "GAME_INIT" | "GAME_UPDATE" => Some(&json["data"]),
+                _ => json["data"].get("gameView"),
+            };
+            if let Some(view) = raw_view.filter(|v| v.is_object()) {
+                self.latest_views.lock().unwrap().insert(seat, view.clone());
+            }
+        }
         if e.to.is_none() || e.to == Some(self.watch) {
             if let Some(w) = watcher_event(game_id, &self.human, &json) {
                 // held while it goes to the spectators, so one who starts watching meanwhile (`watch`) gets it once
@@ -152,6 +170,363 @@ impl Hosted {
         names.sort();
         names.dedup();
         names
+    }
+
+    fn export_puzzle_for_seat(
+        &self,
+        seat: usize,
+        name: Option<&str>,
+        text: Option<&str>,
+        objective: Option<&str>,
+    ) -> Result<Value, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sent = self
+            .calls
+            .lock()
+            .unwrap()
+            .send((
+                seat,
+                Call::ExportPuzzle {
+                    name: name.map(str::to_string),
+                    text: text.map(str::to_string),
+                    objective: objective.map(str::to_string),
+                    reply: tx,
+                },
+            ))
+            .is_ok();
+        if sent {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(mut exported)) => {
+                    if let Some(puzzle) = exported.get_mut("puzzle").and_then(Value::as_object_mut) {
+                        let obj = puzzle.get("objective").and_then(Value::as_str).unwrap_or("win");
+                        let hash_input = json!([
+                            obj,
+                            puzzle.get("you").unwrap_or(&Value::Null),
+                            puzzle.get("opponent").unwrap_or(&Value::Null),
+                        ])
+                        .to_string();
+                        let hash = playmat_platform::session::sha256_hex(hash_input.as_bytes());
+                        puzzle.insert("id".into(), json!(format!("p-{}", &hash[..12])));
+                    }
+                    return Ok(exported);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    // Fall back to latest_views when no host thread is actively servicing calls.
+                }
+            }
+        }
+        let views = self.latest_views.lock().unwrap().clone();
+        let Some(view) = views.get(&seat) else {
+            return Err("Save the puzzle when the game is waiting for you to act.".into());
+        };
+        let players =
+            view.get("players").and_then(Value::as_array).ok_or_else(|| "Board state unavailable.".to_string())?;
+        let my_id = view
+            .get("myPlayerId")
+            .and_then(Value::as_str)
+            .or_else(|| self.seats.get(seat).map(|s| s.player_id.as_str()))
+            .unwrap_or("");
+        let you_player = players.iter().find(|p| p.get("playerId").and_then(Value::as_str) == Some(my_id));
+        let opp_player = players.iter().find(|p| p.get("playerId").and_then(Value::as_str) != Some(my_id));
+        let opp_seat = opp_player
+            .and_then(|p| p.get("playerId").and_then(Value::as_str))
+            .and_then(|pid| self.seats.iter().position(|s| s.player_id == pid));
+
+        let mut left = Vec::new();
+        let you_hand = card_map_names(view.get("myHand"));
+        let opp_hand =
+            opp_seat.and_then(|s| views.get(&s)).map(|v| card_map_names(v.get("myHand"))).unwrap_or_default();
+
+        let you_side = extract_puzzle_side(you_player, you_hand, &mut left, "your");
+        let opp_side = extract_puzzle_side(opp_player, opp_hand, &mut left, "the opponent's");
+        let opp_life = opp_side.get("life").and_then(Value::as_i64).unwrap_or(20);
+        let obj = if objective == Some("survive") { "survive" } else { "win" };
+        let puzzle_name = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Puzzle");
+        let puzzle_text = text.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| {
+            if obj == "survive" {
+                "Survive their turn.".into()
+            } else {
+                format!("Your opponent is at {opp_life} life. Win this turn.")
+            }
+        });
+
+        let hash_input = json!([obj, &you_side, &opp_side]).to_string();
+        let hash = playmat_platform::session::sha256_hex(hash_input.as_bytes());
+        let id = format!("p-{}", &hash[..12]);
+        let mut puzzle = json!({
+            "id": id,
+            "name": puzzle_name,
+            "text": puzzle_text,
+            "objective": obj,
+            "you": you_side,
+            "opponent": opp_side,
+        });
+        if obj == "survive" {
+            puzzle["firstTurn"] = json!("opponent");
+        }
+        Ok(json!({
+            "puzzle": puzzle,
+            "left": left,
+        }))
+    }
+}
+
+fn card_map_names(map: Option<&Value>) -> Vec<String> {
+    let Some(obj) = map.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    obj.values()
+        .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::trim))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn extract_puzzle_side(player: Option<&Value>, hand: Vec<String>, left: &mut Vec<String>, whose: &str) -> Value {
+    let life = player.and_then(|p| p.get("life")).and_then(Value::as_i64).unwrap_or(20);
+    let graveyard = card_map_names(player.and_then(|p| p.get("graveyard")));
+    let mut battlefield = Vec::new();
+    if let Some(bf) = player.and_then(|p| p.get("battlefield")).and_then(Value::as_object) {
+        for perm in bf.values() {
+            let name = perm.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            if perm.get("isToken").and_then(Value::as_bool).unwrap_or(false) {
+                left.push(format!("a {name} token ({whose})"));
+                continue;
+            }
+            if perm.get("transformed").and_then(Value::as_bool).unwrap_or(false)
+                || perm.get("faceDown").and_then(Value::as_bool).unwrap_or(false)
+                || perm.get("isFaceDown").and_then(Value::as_bool).unwrap_or(false)
+            {
+                left.push(format!("{name}, transformed or face down ({whose})"));
+                continue;
+            }
+            let is_aura = perm
+                .get("subTypes")
+                .and_then(Value::as_array)
+                .is_some_and(|st| st.iter().any(|s| s.as_str().is_some_and(|t| t.eq_ignore_ascii_case("Aura"))));
+            if is_aura {
+                left.push(format!("{name}, an aura ({whose})"));
+                continue;
+            }
+            let has_counters = perm.get("counters").is_some_and(|c| match c {
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => false,
+            });
+            if has_counters {
+                left.push(format!("counters on {name} ({whose})"));
+            }
+            let tapped = perm.get("tapped").and_then(Value::as_bool).unwrap_or(false);
+            if tapped {
+                battlefield.push(format!("{name}|tapped"));
+            } else {
+                battlefield.push(name.to_string());
+            }
+        }
+    }
+    json!({
+        "life": life,
+        "hand": hand,
+        "battlefield": battlefield,
+        "graveyard": graveyard,
+        "library": [],
+    })
+}
+
+struct CancellableDecider<'a> {
+    inner: &'a mut playmat_ai::search::Table,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Decider for CancellableDecider<'_> {
+    fn answer(&mut self, game: &Game, seat: Seat, q: &Query) -> Answer {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Answer::Stop;
+        }
+        self.inner.answer(game, seat, q)
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.inner.stopped()
+    }
+}
+
+fn simulate_ai_game(db: &CardDb, req: SimGameRequest, cancelled: Arc<AtomicBool>) -> SimGameResult {
+    let n_seats = req.seats.len();
+    if n_seats < 2 {
+        return SimGameResult {
+            winner: None,
+            first: 0,
+            turns: 0,
+            life_by_seat: Vec::new(),
+            error: Some("a game needs at least two seats".into()),
+        };
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return SimGameResult {
+            winner: None,
+            first: 0,
+            turns: 0,
+            life_by_seat: vec![0; n_seats],
+            error: Some("cancelled".into()),
+        };
+    }
+    let run = catch_unwind(AssertUnwindSafe(|| -> SimGameResult {
+        let commander_rules = CommanderRules::from_game_type(&req.game_type);
+        let starting_life = if commander_rules.enabled {
+            let lower = req.game_type.to_ascii_lowercase();
+            if lower.contains("brawl") {
+                if n_seats > 2 {
+                    30
+                } else {
+                    25
+                }
+            } else if lower.contains("oathbreaker") {
+                20
+            } else {
+                40
+            }
+        } else {
+            20
+        };
+        let mut game = Game::new(n_seats, JavaRandom::new(req.seed).state());
+        game.starting_life = starting_life;
+        game.commander_rules = commander_rules;
+        if req.seats.iter().any(|s| !s.commanders.is_empty()) && !game.commander_rules.enabled {
+            game.commander_rules.enabled = true;
+            game.commander_rules.check_commander_damage = true;
+        }
+        if n_seats > 2 {
+            game.attack_option = MultiplayerAttackOption::Multiple;
+        }
+        for seat in 0..n_seats {
+            game.player_mut(seat).life = starting_life;
+        }
+        for (seat, s) in req.seats.iter().enumerate() {
+            let mut library = Vec::new();
+            for name in &s.deck {
+                let Some(def) = db.get(name) else {
+                    return SimGameResult {
+                        winner: None,
+                        first: 0,
+                        turns: 0,
+                        life_by_seat: vec![starting_life; n_seats],
+                        error: Some(format!("card not in the engine: {name}")),
+                    };
+                };
+                library.push(game.create_obj(def, seat, Zone::Library));
+            }
+            game.rng.shuffle(&mut library);
+            game.player_mut(seat).library = library;
+            for name in &s.commanders {
+                let Some(def) = db.get(name) else {
+                    return SimGameResult {
+                        winner: None,
+                        first: 0,
+                        turns: 0,
+                        life_by_seat: vec![starting_life; n_seats],
+                        error: Some(format!("commander not in the engine: {name}")),
+                    };
+                };
+                let is_sig =
+                    game.commander_rules.is_oathbreaker && (def.is(CardType::Instant) || def.is(CardType::Sorcery));
+                let id = game.create_obj(def, seat, Zone::Command);
+                game.register_commander(seat, id, is_sig);
+            }
+            for name in &s.sideboard {
+                if let Some(def) = db.get(name) {
+                    let id = game.create_obj(def, seat, Zone::Outside);
+                    game.player_mut(seat).outside.push(id);
+                }
+            }
+            game.player_mut(seat).sideboard = s.sideboard.len();
+        }
+        let first = game.rng.next_int_bound(n_seats as i32) as usize;
+        for seat in 0..n_seats {
+            rules::draw(&mut game, seat, 7);
+        }
+        let configs: Vec<Option<playmat_ai::search::Config>> = req
+            .seats
+            .iter()
+            .map(|s| {
+                playmat_ai::entrants::seat(Some(s.skill.clamp(1, 10)), None).map(|mut c| {
+                    c.threads = 1;
+                    if s.ai_type == "COMPUTER_MONTE_CARLO" {
+                        c.policy = playmat_ai::decision::PolicyKind::Mcts;
+                    }
+                    c
+                })
+            })
+            .collect();
+        let free_mulligans = if n_seats > 2 || game.commander_rules.enabled { 1 } else { 0 };
+        playmat_ai::mulligan::london(
+            &mut game,
+            first,
+            free_mulligans,
+            &mut |g, seat, taken| playmat_ai::mulligan::wants(g, seat, taken, configs[seat].as_ref()),
+            &mut |g, seat| playmat_ai::mulligan::bottom(g, seat, configs[seat].as_ref()),
+        );
+        game.turn = 1;
+        game.active = Some(first);
+        game.priority = Some(first);
+        game.step = Some(Step::Upkeep);
+
+        let mut table = playmat_ai::search::Table::new(configs);
+        let mut decider = CancellableDecider { inner: &mut table, cancelled: cancelled.clone() };
+        rules::play_from_priority(&mut game, &mut decider, req.max_turns);
+
+        let life_by_seat: Vec<i32> = (0..n_seats).map(|s| game.player(s).life).collect();
+        if cancelled.load(Ordering::Relaxed) {
+            return SimGameResult {
+                winner: None,
+                first,
+                turns: game.turn,
+                life_by_seat,
+                error: Some("cancelled".into()),
+            };
+        }
+        let alive: Vec<usize> = (0..n_seats).filter(|&s| !game.player(s).lost).collect();
+        let winner = if alive.len() == 1 { Some(alive[0]) } else { None };
+        SimGameResult { winner, first, turns: game.turn, life_by_seat, error: None }
+    }));
+    match run {
+        Ok(res) => res,
+        Err(e) => {
+            let why = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic during simulation".into());
+            SimGameResult { winner: None, first: 0, turns: 0, life_by_seat: vec![0; n_seats], error: Some(why) }
+        }
+    }
+}
+
+impl HostRuntime for Hosts {
+    fn simulate_game(&self, req: SimGameRequest, cancelled: Arc<AtomicBool>) -> SimGameResult {
+        let card_db = db();
+        simulate_ai_game(&card_db, req, cancelled)
+    }
+
+    fn export_puzzle(
+        &self,
+        game_id: &str,
+        user: &str,
+        name: Option<&str>,
+        text: Option<&str>,
+        objective: Option<&str>,
+    ) -> Result<Value, String> {
+        let Some(hosted) = self.get(game_id) else {
+            return Err("That game isn't running.".into());
+        };
+        let Some(seat) = hosted.seat_of(Some(user)) else {
+            return Err("You are not seated in that game.".into());
+        };
+        hosted.export_puzzle_for_seat(seat, name, text, objective)
     }
 }
 
@@ -483,6 +858,11 @@ impl Hosts {
             tournament_id: data["tournamentId"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
             career: data.get("career").filter(|v| v.is_object()).cloned(),
         };
+        let allow_unverified = match std::env::var("XMAGE_RUST_HOST_ALLOW_UNVERIFIED") {
+            Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes") => true,
+            Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no") => false,
+            _ => java_url.is_none(),
+        };
         let start = Start {
             game_id: game_id.clone(),
             seed,
@@ -496,6 +876,7 @@ impl Hosts {
             drop_stale: true,
             prelude,
             lines: data["lines"].as_bool().unwrap_or(false),
+            allow_unverified,
         };
         // known before the game starts, so its calls (the client joins at once) wait for it
         let chat_id = playmat_host::ids::Ids::chat_of(&game_id);
@@ -508,6 +889,7 @@ impl Hosts {
             subscribers: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             watched: Mutex::new(None),
+            latest_views: Mutex::new(HashMap::new()),
             watch,
             human,
             chat_id: chat_id.clone(),
@@ -527,6 +909,16 @@ impl Hosts {
         std::thread::Builder::new()
             .name(format!("host events {game_id}"))
             .spawn(move || {
+                if start.allow_unverified {
+                    let mut warned = std::collections::HashSet::new();
+                    for s in start.seats.iter().chain(start.prelude.iter().flat_map(|p| p.start.seats.iter())) {
+                        for c in s.deck.iter().chain(s.commanders.iter()).chain(s.sideboard.iter()) {
+                            if !playmat_engine::is_verified(c) && warned.insert(c.as_str()) {
+                                warn!("Rust host: allowing unverified translated card in standalone mode: {c}");
+                            }
+                        }
+                    }
+                }
                 let game = match HostedGame::start_with(start, db(), (calls, calls_in)) {
                     Ok(g) => g,
                     Err(why) => {
@@ -990,6 +1382,7 @@ mod tests {
             subscribers: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             watched: Mutex::new(None),
+            latest_views: Mutex::new(HashMap::new()),
             watch: 0,
             human: String::new(),
             chat_id: String::new(),
@@ -1645,5 +2038,261 @@ mod tests {
         assert_eq!(c_state["profile"]["coins"], 25);
         assert_eq!(c_state["profile"]["xp"], 50);
         assert_eq!(c_state["profile"]["wins"], 1);
+    }
+
+    #[test]
+    fn simulate_ai_game_runs_2p_4p_commander_and_cancellation() {
+        use playmat_platform::solo::SimSeat;
+
+        let card_db = db();
+        let make_deck = |land: &str, c1: &str, c2: &str, copies_land: usize, copies_each: usize| -> Vec<String> {
+            let mut d = Vec::new();
+            for _ in 0..copies_land {
+                d.push(land.to_string());
+            }
+            for _ in 0..copies_each {
+                d.push(c1.to_string());
+                d.push(c2.to_string());
+            }
+            d
+        };
+
+        // 2-player duel finishes within turn cap
+        let duel = simulate_ai_game(
+            &card_db,
+            SimGameRequest {
+                game_type: "Two Player Duel".into(),
+                seats: vec![
+                    SimSeat {
+                        name: "Red".into(),
+                        deck: make_deck("Mountain", "Raging Goblin", "Lightning Bolt", 24, 18),
+                        commanders: Vec::new(),
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                    SimSeat {
+                        name: "Green".into(),
+                        deck: make_deck("Forest", "Grizzly Bears", "Giant Growth", 24, 18),
+                        commanders: Vec::new(),
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                ],
+                seed: 42,
+                max_turns: 6,
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(duel.error.is_none(), "unexpected error: {:?}", duel.error);
+        assert_eq!(duel.life_by_seat.len(), 2);
+        assert!(duel.turns >= 1);
+
+        // 4-player Commander Free For All pod initializes 40 life and runs
+        let pod = simulate_ai_game(
+            &card_db,
+            SimGameRequest {
+                game_type: "Commander Free For All".into(),
+                seats: vec![
+                    SimSeat {
+                        name: "A".into(),
+                        deck: make_deck("Mountain", "Raging Goblin", "Shock", 39, 30),
+                        commanders: vec!["Krenko, Mob Boss".into()],
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                    SimSeat {
+                        name: "B".into(),
+                        deck: make_deck("Island", "Wind Drake", "Opt", 39, 30),
+                        commanders: vec!["Talrand, Sky Summoner".into()],
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                    SimSeat {
+                        name: "C".into(),
+                        deck: make_deck("Swamp", "Walking Corpse", "Doom Blade", 39, 30),
+                        commanders: vec!["Meren of Clan Nel Toth".into()],
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                    SimSeat {
+                        name: "D".into(),
+                        deck: make_deck("Forest", "Grizzly Bears", "Giant Growth", 39, 30),
+                        commanders: vec!["Ghalta, Primal Hunger".into()],
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                ],
+                seed: 99,
+                max_turns: 4,
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(pod.error.is_none(), "unexpected pod error: {:?}", pod.error);
+        assert_eq!(pod.life_by_seat.len(), 4);
+        assert!(pod.turns >= 1);
+
+        // Pre-cancelled simulation returns cancelled immediately
+        let cancelled = simulate_ai_game(
+            &card_db,
+            SimGameRequest {
+                game_type: "Two Player Duel".into(),
+                seats: vec![
+                    SimSeat {
+                        name: "A".into(),
+                        deck: make_deck("Mountain", "Raging Goblin", "Shock", 24, 18),
+                        commanders: Vec::new(),
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                    SimSeat {
+                        name: "B".into(),
+                        deck: make_deck("Forest", "Grizzly Bears", "Giant Growth", 24, 18),
+                        commanders: Vec::new(),
+                        sideboard: Vec::new(),
+                        skill: 1,
+                        ai_type: "COMPUTER_MAD".into(),
+                    },
+                ],
+                seed: 7,
+                max_turns: 10,
+            },
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert_eq!(cancelled.error.as_deref(), Some("cancelled"));
+    }
+
+    #[test]
+    fn hosted_puzzle_export_snapshots_live_view_and_tracks_left_items() {
+        let (calls, calls_in) = std::sync::mpsc::channel();
+        drop(calls_in);
+        let hosted = Hosted {
+            calls: Mutex::new(calls),
+            seats: vec![
+                SeatInfo { player_id: "p1".into(), name: "Alice".into(), human: true },
+                SeatInfo { player_id: "p2".into(), name: "Computer".into(), human: false },
+            ],
+            subscribers: Mutex::new(Vec::new()),
+            watchers: Mutex::new(Vec::new()),
+            watched: Mutex::new(None),
+            latest_views: Mutex::new(HashMap::from([(
+                0usize,
+                json!({
+                    "myPlayerId": "p1",
+                    "myHand": {
+                        "h1": {"name": "Lightning Bolt"}
+                    },
+                    "players": [
+                        {
+                            "playerId": "p1",
+                            "life": 14,
+                            "graveyard": {"g1": {"name": "Shock"}},
+                            "battlefield": {
+                                "b1": {"name": "Mountain", "tapped": false, "isToken": false, "subTypes": ["Mountain"], "counters": []},
+                                "b2": {"name": "Goblin", "tapped": false, "isToken": true, "subTypes": ["Goblin"], "counters": []},
+                                "b3": {"name": "Grizzly Bears", "tapped": true, "isToken": false, "subTypes": ["Bear"], "counters": [{"name": "+1/+1", "count": 1}]}
+                            }
+                        },
+                        {
+                            "playerId": "p2",
+                            "life": 3,
+                            "graveyard": {},
+                            "battlefield": {
+                                "b4": {"name": "Pacifism", "tapped": false, "isToken": false, "subTypes": ["Aura"], "counters": []}
+                            }
+                        }
+                    ]
+                }),
+            )])),
+            watch: 0,
+            human: "p1".into(),
+            chat_id: "chat-1".into(),
+            token: "tok".into(),
+            ai_eval_inbox: Mutex::new(None),
+        };
+        let exported = hosted.export_puzzle_for_seat(0, Some("Bolt Win"), None, Some("win")).unwrap();
+        assert_eq!(exported["puzzle"]["name"], json!("Bolt Win"));
+        assert_eq!(exported["puzzle"]["you"]["life"], json!(14));
+        assert_eq!(exported["puzzle"]["you"]["hand"], json!(["Lightning Bolt"]));
+        assert_eq!(exported["puzzle"]["you"]["graveyard"], json!(["Shock"]));
+        assert_eq!(exported["puzzle"]["opponent"]["life"], json!(3));
+        let bf = exported["puzzle"]["you"]["battlefield"].as_array().unwrap();
+        assert!(bf.contains(&json!("Mountain")));
+        assert!(bf.contains(&json!("Grizzly Bears|tapped")));
+        let left = exported["left"].as_array().unwrap();
+        assert!(left.iter().any(|x| x.as_str().is_some_and(|s| s.contains("Goblin token"))));
+        assert!(left.iter().any(|x| x.as_str().is_some_and(|s| s.contains("counters on Grizzly Bears"))));
+        assert!(left.iter().any(|x| x.as_str().is_some_and(|s| s.contains("Pacifism, an aura"))));
+    }
+
+    #[test]
+    fn hosted_puzzle_export_uses_live_host_call_and_stamps_position_id() {
+        let (calls, calls_in) = std::sync::mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            let (seat, call) = calls_in.recv().expect("export call");
+            assert_eq!(seat, 0);
+            let Call::ExportPuzzle { name, text, objective, reply } = call else {
+                panic!("expected Call::ExportPuzzle, got {call:?}");
+            };
+            assert_eq!(name.as_deref(), Some("Live Host"));
+            assert_eq!(text, None);
+            assert_eq!(objective.as_deref(), Some("win"));
+            reply
+                .send(Ok(json!({
+                    "puzzle": {
+                        "id": "p-placeholder0",
+                        "name": "Live Host",
+                        "text": "Your opponent is at 6 life. Win this turn.",
+                        "objective": "win",
+                        "you": {
+                            "life": 15,
+                            "hand": ["Lightning Bolt"],
+                            "battlefield": ["Mountain"],
+                            "graveyard": [],
+                            "library": ["Shock", "Mountain", "Forest"]
+                        },
+                        "opponent": {
+                            "life": 6,
+                            "hand": ["Opt", "Wind Drake"],
+                            "battlefield": [],
+                            "graveyard": [],
+                            "library": ["Island", "Plains", "Swamp"]
+                        }
+                    },
+                    "left": []
+                })))
+                .unwrap();
+        });
+        let hosted = Hosted {
+            calls: Mutex::new(calls),
+            seats: vec![
+                SeatInfo { player_id: "p1".into(), name: "Alice".into(), human: true },
+                SeatInfo { player_id: "p2".into(), name: "Computer".into(), human: false },
+            ],
+            subscribers: Mutex::new(Vec::new()),
+            watchers: Mutex::new(Vec::new()),
+            watched: Mutex::new(None),
+            latest_views: Mutex::new(HashMap::new()),
+            watch: 0,
+            human: "p1".into(),
+            chat_id: "chat-2".into(),
+            token: "tok".into(),
+            ai_eval_inbox: Mutex::new(None),
+        };
+        let exported = hosted.export_puzzle_for_seat(0, Some("Live Host"), None, Some("win")).unwrap();
+        responder.join().unwrap();
+        assert_eq!(exported["puzzle"]["opponent"]["hand"], json!(["Opt", "Wind Drake"]));
+        assert_eq!(exported["puzzle"]["opponent"]["library"], json!(["Island", "Plains", "Swamp"]));
+        assert_eq!(exported["puzzle"]["you"]["library"], json!(["Shock", "Mountain", "Forest"]));
+        let id = exported["puzzle"]["id"].as_str().unwrap();
+        assert!(id.starts_with("p-"));
+        assert_eq!(id.len(), 14);
+        assert_ne!(id, "p-placeholder0");
     }
 }

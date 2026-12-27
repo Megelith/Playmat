@@ -1711,6 +1711,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "playmat-catalog-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "playmat-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "playmat-engine"
 version = "0.1.0"
 dependencies = [
@@ -1729,6 +1754,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http",
+ "playmat-ai",
  "playmat-engine",
  "playmat-host",
  "playmat-platform",

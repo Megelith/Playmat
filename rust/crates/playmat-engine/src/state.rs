@@ -116,6 +116,8 @@ pub enum ControlUntil {
     Forever,
     /// until the cleanup step
     EndOfTurn,
+    /// until the end of combat (`Tahngarth, First Mate`)
+    EndOfCombat,
     /// while the new controller controls the source (`Duration.WhileControlled`)
     WhileControlled(ObjId, u32),
     /// until the source leaves the battlefield (`Duration.UntilSourceLeavesBattlefield`)
@@ -130,6 +132,10 @@ pub enum ControlUntil {
     WhileTargetEnchanted,
     /// until the cleanup step of `seat`'s next turn after `cast_turn` (`Duration.UntilEndOfYourNextTurn`)
     UntilEndOfYourNextTurn(Seat, u32),
+    /// while the target permanent has at least one counter of the named kind (`Shield Broker`: `"shield"`)
+    WhileHasCounter(&'static str),
+    /// `OldManOfTheSeaEffect`: while source stays on battlefield tapped and target's power <= source's power
+    WhileTappedAndPowerAtMost(ObjId, u32),
 }
 
 /// A permanent's control change: who controls it, until when, and who controlled it before
@@ -226,6 +232,18 @@ pub struct Obj {
     pub zone: Zone,
     pub tapped: bool,
     pub damage: i32,
+    /// number of times this permanent has transformed (`PermanentImpl.transformCount`, CR 701.28f)
+    pub transform_count: u32,
+    /// number of creatures devoured as this entered the battlefield (`DevouredCreaturesCount`)
+    pub devoured: i32,
+    /// subtypes of creatures devoured as this entered (`TwiceDevouredGoblins`)
+    pub devoured_subtypes: Vec<String>,
+    /// toughness of the creature sacrificed to emerge this spell (`AdiposeOffspringValue`)
+    pub emerged_toughness: Option<i32>,
+    /// whether this land entered by being played (`PlayLandWatcher`: `Deep Gnome Terramancer`)
+    pub played_as_land: bool,
+    /// creatures tapped to convoke this spell (`ConvokedSourcePredicate`, `ConvokedSourceCount`)
+    pub convoked: Vec<ObjId>,
     pub counters: Vec<(String, i32)>,
     /// its counters as it last left the battlefield
     pub lki_counters: Vec<(String, i32)>,
@@ -265,6 +283,22 @@ pub struct Obj {
     pub kicked: bool,
     /// specific kicker mana cost strings paid as it was cast (e.g. `["{B}", "{R}"]`)
     pub kicked_costs: Vec<String>,
+    /// mana value of creature card discarded for kicker cost (`Dralnu's Pet`)
+    pub kicked_discard_mv: i32,
+    /// cast with Jade Orb of Dragonkind mana: enters with hexproof until controller's next turn
+    pub jade_orb_hexproof: bool,
+    /// cast with Domri, Chaos Bringer mana: enters with riot
+    pub domri_riot: bool,
+    /// cast with Abstruse Appropriation: colorless mana may be spent as any color
+    pub colorless_as_any_color: bool,
+    /// marked by Gandalf of the Secret Fire: exile with 3 time counters and suspend instead of graveyard on resolution
+    pub gandalf_suspend: bool,
+    /// marked by Mavinda, Students' Advocate: costs {8} more if not targeting a creature you control
+    pub mavinda_cast: bool,
+    /// marked by Goliath Daydreamer: exile with a dream counter instead of graveyard on resolution
+    pub goliath_dream: bool,
+    /// marked by Galea, Kindler of Hope: attach to target creature you control when it enters
+    pub galea_attach: bool,
     /// it entered the battlefield by resolving as a spell
     pub cast: bool,
     /// `cast` as it last left the battlefield (an ability of it that resolves later looks back)
@@ -285,6 +319,8 @@ pub struct Obj {
     pub flashback_turn: Option<u32>,
     /// that flashback costs {0} instead of its mana cost (Archmage's Newt while saddled)
     pub flashback_free: bool,
+    /// it has harmonize for its mana cost this turn (Songcrafter Mage), while it stays in the graveyard
+    pub harmonize_turn: Option<u32>,
     /// a Case that was solved
     pub solved: bool,
     /// what it was before an effect changed its characteristics (`def`) until end of turn
@@ -297,6 +333,8 @@ pub struct Obj {
     pub lost_all_at: u64,
     /// a static "as long as …, it's a creature" applied: the card as it is without it
     pub becomes_base: Option<Arc<CardDef>>,
+    /// a Licid turned into an Aura enchantment (`LicidEffect`): the mana cost of its special action to end the effect
+    pub licid_aura: Option<String>,
     /// the Auras whose "enchanted … is a …" (`BecomesCreatureAttachedEffect`) `def` has, in timestamp order
     pub becomes_auras: Vec<ObjId>,
     /// the Auras' "is a creature" applied over a def it had until end of turn (`until_end_of_turn_def`): as that
@@ -311,8 +349,12 @@ pub struct Obj {
     pub chosen_type: Option<String>,
     /// the player chosen as it entered (`ChoosePlayerEffect`)
     pub chosen_player: Option<Seat>,
+    /// secretly chosen opponent and whether they have been revealed (`ChooseSecretOpponentEffect`)
+    pub secret_opponent: Option<(Seat, bool)>,
     /// the card name chosen as it entered (Petrified Hamlet), while it's on the battlefield
     pub chosen_name: Option<String>,
+    /// the color chosen as it entered (`ChooseColorEffect`, `Shimmerwilds Growth`)
+    pub chosen_color: Option<crate::card::Color>,
     /// the lines a permanent adds to its rules in a view, by key (`Permanent.addInfo`: "Chosen color: Black")
     pub info: Vec<(String, String)>,
     /// prepared: the copy of its prepare spell in exile
@@ -321,6 +363,8 @@ pub struct Obj {
     pub prepared_for: Option<(ObjId, u32)>,
     /// in exile, in the zone of the source (and its zone change count) that exiled it (`CardUtil.getExileZoneId`)
     pub exiled_with: Option<(ObjId, u32)>,
+    /// previous `exiled_with` preserved across moving out of exile (for `VoltaicVisionaryTriggeredAbility`)
+    pub last_exiled_with: Option<(ObjId, u32)>,
     /// it transformed on the battlefield (not entered transformed): its card's other face is a card of its own
     pub transformed_in_place: bool,
     /// it flipped on the battlefield (`PermanentImpl.flip`)
@@ -349,6 +393,8 @@ pub struct Obj {
     pub uncounterable: bool,
     /// the X it was cast with, while it's on the battlefield
     pub cast_x: i32,
+    /// a spell's controller and mana value as it was countered, for following effects such as Illumination
+    pub countered_spell_lki: Option<(Seat, i32)>,
     /// what it was before an effect changed its characteristics (`def`) for as long as it stays on the battlefield
     pub printed_def: Option<Arc<CardDef>>,
     /// a land's card as it was before Leyline of the Guildpact made it every basic land type
@@ -472,6 +518,27 @@ pub struct Obj {
     pub mana_spent: u32,
     /// of it, the mana a Treasure made (`ManaPaidSourceWatcher.getTreasurePaid`)
     pub treasure_spent: u32,
+    /// mana from Desert / Cave / Artifact / Creature sources spent to cast this spell
+    pub desert_spent: u32,
+    pub cave_spent: u32,
+    pub artifact_spent: u32,
+    pub creature_spent: u32,
+    /// greatest power among creatures controlled as this spell was cast (`LifestreamsBlessingWatcher`)
+    pub cast_greatest_power: i32,
+    /// mana value of creature returned for web-slinging (`ScarletSpiderBenReillyValue`)
+    pub web_slung_mv: i32,
+    /// extra +1/+1 counters granted when entering from a mana rider (`Wookiee Mystic`)
+    pub enter_p1p1: i32,
+    /// Laquatus's Champion / Soul Scourge: target player remembered by ETB trigger for LTB trigger
+    pub linked_player: Option<Seat>,
+    /// `JeweledAmulet`: mana spent to put charge counter on this permanent
+    pub jeweled_mana: Option<Mana>,
+    /// `VolosJournalToken`: creature types noted on this artifact
+    pub noted_types: Vec<String>,
+    /// `KaitoDancingShadow`: turn on which this planeswalker may activate loyalty abilities twice
+    pub extra_loyalty_turn: Option<u32>,
+    /// Ravenous Wampa: toughness of creature sacrificed to pay monstrous cost
+    pub sacrificed_toughness: i32,
     /// of it, the mana a snow source made (`ManaPaidSourceWatcher.getSnowPaid`)
     pub snow_spent: u32,
     /// of it, the snow mana spent by color WUBRG (`ManaPaidSourceWatcher.checkSnowColor`)
@@ -479,7 +546,7 @@ pub struct Obj {
     /// the turn it last entered the battlefield
     pub entered_turn: u32,
     /// the turn and how many times this permanent became a target in it
-    pub targeted: (u32, u32),
+    pub targeted: (u32, Seat, u32),
     /// exiled "on an adventure": its owner may cast the creature from exile
     pub on_adventure: bool,
     /// the zone Java keeps for an adventurer card's adventure part (`CardWithSpellOption`): it follows the card,
@@ -547,6 +614,44 @@ pub struct Obj {
     pub is_signature_spell: bool,
     /// CR 903.9a/b: zcc at which this commander moved to graveyard/exile/hand/library and awaits return-to-command-zone choice
     pub commander_zone_pending: Option<u32>,
+    /// token created via `EmbalmEffect` (`VizierOfManyFacesCopyApplier`)
+    pub embalmed_token: bool,
+    /// `ChooseTwoBasicLandTypesEffect` (`Illusionary Terrain`)
+    pub chosen_basic_land_pair: Option<(String, String)>,
+    /// may spend mana as though it were mana of any color to cast this card (`Intellect Devourer`)
+    pub play_any_color: bool,
+    /// when this resolving spell would go to graveyard, exile it linked to `(src, src_zcc)` (`Forger's Foundry`, `Rod of Absorption`)
+    pub exile_on_resolve_to: Option<(ObjId, u32)>,
+    /// played from graveyard via `Serra Paragon` (dies -> exile it and controller gains 2 life)
+    pub serra_paragon_played: bool,
+    /// played from graveyard via `The Eighth Doctor` (would leave bf -> exile instead)
+    pub eighth_doctor_played: bool,
+    /// exiled by `Chiss-Goria, Forge Tyrant`: `(src, src_zcc, turn)` playable as artifact once with affinity
+    pub chiss_goria_affinity: Option<(ObjId, u32, u32)>,
+    /// exiled by `Prowl, Stoic Strategist`: `(prowl_id, prowl_zcc)`
+    pub prowl_exiled_by: Option<(ObjId, u32)>,
+    /// last card name(s) put into graveyard to pay `JestersScepterCost`
+    pub jester_last_names: Vec<String>,
+    /// starting loyalty override for `Ob Nixilis, the Adversary` Casualty X copy
+    pub ob_nixilis_starting_loyalty: Option<i32>,
+    /// `CelestialReunionAbility`: creature type chosen when optional behold cost was paid
+    pub celestial_reunion_type: Option<String>,
+    /// `Apex Observatory`: chosen card type shared among two craft materials
+    pub apex_chosen_type: Option<CardType>,
+    /// `Ice Cauldron`: last noted type and amount of mana spent on activation
+    pub ice_cauldron_mana: Option<Mana>,
+    /// `Ice Cauldron`: exiled nonland card castable by `Seat` while it remains exiled
+    pub ice_cauldron_castable: Option<Seat>,
+    /// `Krovikan Vampire`: `(vampire_id, vampire_zcc, controller)` for sacrifice-on-lose-control
+    pub krovikan_owner: Option<(ObjId, u32, Seat)>,
+    /// `Opposition Agent`: card exiled while opponent searched, playable by `Seat` with any color
+    pub opp_agent_playable: Option<Seat>,
+    /// `Shared Fate`: face-down exiled card playable by `Seat`
+    pub shared_fate_for: Option<Seat>,
+    /// `Uvilda, Dean of Perfection`: owner removing hone counters on upkeep while exiled
+    pub uvilda_hone_owner: Option<Seat>,
+    /// `Uvilda, Dean of Perfection`: castable with `{4}` discount after last hone counter removed
+    pub uvilda_cast_discount: bool,
 }
 
 impl Obj {
@@ -672,6 +777,9 @@ pub struct Player {
     /// source a snow symbol's filter checks. Kept in line with `mana_pool` by `sync_pool_units`
     /// (and, third, whether a Treasure made it: `ManaPaidSourceWatcher`'s treasure count)
     pub pool_units: Vec<(u8, bool, bool)>,
+    /// parallel source-type bitmask per unit in `pool_units`:
+    /// 1=Desert, 2=Cave, 4=Artifact, 8=Creature, 16=BasicLand, 32=SpecialPayment, 64=Land
+    pub pool_source_flags: Vec<u8>,
     /// how much of the pool's {R} lasts until end of combat (firebending)
     pub combat_red: u32,
     /// how much of each kind of the pool's mana lasts until end of turn (`UntilEndOfTurnManaEffect`: mana added with
@@ -694,6 +802,8 @@ pub struct Player {
     /// the maximum hand size reduced by this for the rest of the game (`MaximumHandSizeControllerEffect(n,
     /// Duration.EndOfGame, REDUCE)`: Inspired Idea)
     pub max_hand_reduction: u32,
+    /// number of upcoming draw steps this player must skip (`SkipNextDrawStepControllerEffect`)
+    pub skip_next_draws: u32,
     /// declared an attacker this turn (`PlayerAttackedWatcher`)
     pub attacked: bool,
     /// the attackers declared this turn, over every combat (`PlayerAttackedWatcher.getNumberOfAttackersCurrentTurn`)
@@ -715,6 +825,10 @@ pub struct Player {
     pub life_gained: i32,
     /// spells they cast this turn, and how many of them were instants or sorceries
     pub spells_cast: u32,
+    /// first spell they cast this turn `(id, zcc)` (`FirstSpellCastThisTurnWatcher`: Maelstrom Nexus)
+    pub first_spell_cast: Option<(ObjId, u32)>,
+    /// first spell they cast from exile this turn `(id, zcc)` (`WildMagicSorcererWatcher`: Wild-Magic Sorcerer)
+    pub first_spell_from_exile: Option<(ObjId, u32)>,
     pub instants_sorceries_cast: u32,
     /// the names of the spells they cast this game, in order (`ApproachOfTheSecondSunWatcher`)
     pub cast_this_game: Vec<String>,
@@ -724,6 +838,20 @@ pub struct Player {
     pub sacrificed: u32,
     /// mana spent on spells this turn (`ExpendWatcher`)
     pub expended: u32,
+    /// energy counters paid or lost this turn (`EnergySpentOrLostWatcher`)
+    pub energy_spent_this_turn: i32,
+    /// number of turns this player has begun this game (`SarkhansScornWatcher`)
+    pub turns_begun: i32,
+    /// players this player attacked during their most recent turn (`AvengeWatcher`, `OKagachiVengefulKamiWatcher`)
+    pub attacked_players_last_turn: Vec<Seat>,
+    /// whether this player was dealt combat damage since their last turn ended (`MarchesaResoluteMonarchWatcher`)
+    pub combat_damaged_since_last_turn: bool,
+    /// `BlockedOrBeenBlockedSinceYourLastUpkeepWatcher`: permanents (id, zcc) that blocked or were blocked since this player's last upkeep
+    pub blocked_or_been_blocked_since_upkeep: Vec<(ObjId, u32)>,
+    /// `AttackedOrBlockedSinceYourLastUpkeepWatcher` (`Shape of the Wiitigo`): permanents (id, zcc) that attacked or blocked since this player's last upkeep
+    pub attacked_or_blocked_since_upkeep: Vec<(ObjId, u32)>,
+    /// `PerchProtectionEffect`: this player's life total can't change until their next turn
+    pub life_cant_change_until_next_turn: bool,
     /// lands that entered under their control this turn (`LandfallWatcher`)
     pub lands_entered: u32,
     /// can't cast noncreature spells during this turn (an opponent's Ranger-Captain of Eos)
@@ -772,34 +900,48 @@ pub struct Player {
     pub companion: Option<ObjId>,
     /// whether this player has already used the {3} companion special action this game
     pub companion_used: bool,
+    /// this player's life total as the current turn began (`SengirTheDarkBaronWatcher`)
+    pub start_of_turn_life: i32,
 }
 
 impl Player {
     /// `pool_units` in line with `mana_pool`: mana added without a unit (an effect's) comes last and isn't snow;
     /// mana gone without one (undone, emptied) leaves from the last units of its kind
     pub fn sync_pool_units(&mut self) {
+        while self.pool_source_flags.len() < self.pool_units.len() {
+            self.pool_source_flags.push(0);
+        }
+        self.pool_source_flags.truncate(self.pool_units.len());
         for k in 0..6u8 {
             let have = if k < 5 { self.mana_pool.colored[k as usize] } else { self.mana_pool.colorless } as usize;
             let mut n = self.pool_units.iter().filter(|u| u.0 == k).count();
             while n > have {
                 if let Some(at) = self.pool_units.iter().rposition(|u| u.0 == k) {
                     self.pool_units.remove(at);
+                    self.pool_source_flags.remove(at);
                 }
                 n -= 1;
             }
             for _ in n..have {
                 self.pool_units.push((k, false, false));
+                self.pool_source_flags.push(0);
             }
         }
     }
 
     /// mana made by a source, snow or not, a Treasure or not, into the pool
     pub fn add_pool_mana(&mut self, m: Mana, snow: bool, treasure: bool) {
+        self.add_pool_mana_flagged(m, snow, treasure, 0);
+    }
+
+    /// mana made by a source with source-type bitmask (`1=Desert, 2=Cave, 4=Artifact, 8=Creature`)
+    pub fn add_pool_mana_flagged(&mut self, m: Mana, snow: bool, treasure: bool, flags: u8) {
         self.sync_pool_units();
         for k in 0..6u8 {
             let n = if k < 5 { m.colored[k as usize] } else { m.colorless };
             for _ in 0..n {
                 self.pool_units.push((k, snow, treasure));
+                self.pool_source_flags.push(flags);
             }
         }
         for c in 0..5 {
@@ -927,12 +1069,18 @@ pub struct StackItem {
     pub sacrificed_stats: [i32; 3],
     /// the permanents its `SacrificeTargetCost`s sacrificed, in the order chosen (`SacrificeTargetCost.getPermanents`)
     pub sacrificed: Vec<ObjId>,
+    /// copiable card definition of the first permanent sacrificed as a cost (`The Ever-Changing 'Dane`)
+    pub sacrificed_def: Option<Arc<CardDef>>,
     /// the permanents its station cost tapped (`TapTargetCost`'s "tappedPermanents")
     pub tapped_for_cost: Vec<ObjId>,
     /// a divided target's share for each of its first target group's targets, in order
     pub target_amounts: Vec<i32>,
     /// a delayed triggered ability (it has no ability index)
     pub delayed: Option<Arc<Delayed>>,
+    /// optional mode text and targets for a modal reflexive trigger, chosen as it goes on the stack
+    pub delayed_modes: Vec<(String, Vec<crate::card::TargetDef>)>,
+    /// a modal reflexive trigger's modes and mode count (`DoWhenCostPaidModal`), chosen as it goes on the stack
+    pub reflexive_modes: Option<Arc<(Vec<crate::card::ModeDef>, crate::card::ModeCount)>>,
     /// a modal spell's chosen modes, in printed order (empty: the first)
     pub modes: Vec<usize>,
     /// the X announced as it was cast or activated
@@ -953,6 +1101,8 @@ pub struct StackItem {
     /// `WhenTargetDiesDelayedTriggeredAbility`): the permanent that died and its
     /// controller as it died (`getValue("creatureDied")`, its last known information)
     pub died: Option<(ObjId, Seat)>,
+    /// total counters on `died` as it left the battlefield (`YunaGrandSummonerValue`)
+    pub died_counters: i32,
     /// a "whenever a permanent of the filter leaves the battlefield" trigger: the permanent that left (Java's
     /// `getValue("permanentLeftBattlefield")`), as the object it became
     pub left: Option<ObjId>,
@@ -981,6 +1131,20 @@ pub struct StackItem {
     /// the creature (and its zone-change count) that dealt combat damage to a player for
     /// `Trigger::CombatDamageToPlayerAll`
     pub combat_damager: Option<(ObjId, u32)>,
+    /// the player dealt combat damage by a `DealsDamageToOpponent` trigger (`Froghemoth`)
+    pub damaged_player: Option<Seat>,
+    /// `AbilityImpl.sourcePermanentTransformCount`: the source permanent's transform count when activated or triggered
+    pub source_transform_count: Option<u32>,
+    /// 5-bit WUBRG mask of colored mana spent to pay this activation's cost (`Protective Sphere`)
+    pub spent_colors: u8,
+    /// counter name carried by a counter-added trigger (`Bold Plagiarist`)
+    pub counter_name: Option<String>,
+    /// mana value of card discarded as part of a cost (`Wolf of Devil's Breach`, `Dralnu's Pet`)
+    pub discarded_cost_mv: i32,
+    /// single creature target of an instant/sorcery spell (`Imodane, the Pyrohammer`)
+    pub single_creature_target: Option<(ObjId, u32)>,
+    /// targets were changed by `PsychicBattle` (prevents re-triggering Psychic Battle)
+    pub target_changed: bool,
 }
 
 /// An ability a resolved effect gave one object.
@@ -1046,6 +1210,37 @@ pub struct AnimatedUntil {
     pub base_pt_at: u64,
 }
 
+/// Entry for `PreventNextDamageFromChosenSourceEffect`
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreventNextChosen {
+    pub src: ObjId,
+    pub zcc: u32,
+    pub only_to: Option<Seat>,
+    pub only_combat: bool,
+    pub gain_life: bool,
+    pub controller: Seat,
+    pub turn: u32,
+    pub effect_src: ObjId,
+    pub effect_zcc: u32,
+    pub applier: Option<String>,
+}
+
+/// A permanent transformed by `BecomesCreatureTargetEffect(..., Duration::UntilSourceLeaves)` (Kitesail Larcenist)
+#[derive(Clone, Debug)]
+pub struct AnimatedUntilSourceLeaves {
+    pub obj: ObjId,
+    pub zcc: u32,
+    pub source: ObjId,
+    pub source_zcc: u32,
+    pub def: Arc<CardDef>,
+    pub printed_def: Option<Arc<CardDef>>,
+    pub base_pt: Option<(i32, i32)>,
+    pub base_pt_at: u64,
+    pub lost_all: u8,
+    /// if `Some(seat)`, also reverts when `source` is no longer controlled by `seat` (`Duration::WhileControlled`)
+    pub while_controlled_by: Option<Seat>,
+}
+
 /// A delayed triggered ability a resolved effect set up: "sacrifice that token at end of combat".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delayed {
@@ -1086,9 +1281,12 @@ impl StackItem {
             sacrificed_toughness: None,
             sacrificed_stats: [0; 3],
             sacrificed: Vec::new(),
+            sacrificed_def: None,
             tapped_for_cost: Vec::new(),
             target_amounts: Vec::new(),
             delayed: None,
+            delayed_modes: Vec::new(),
+            reflexive_modes: None,
             modes: Vec::new(),
             x: 0,
             ward_of: None,
@@ -1099,6 +1297,7 @@ impl StackItem {
             spliced: Vec::new(),
             cast_spell: None,
             died: None,
+            died_counters: 0,
             left: None,
             sacrificed_permanent: None,
             cost_discarded: Vec::new(),
@@ -1111,6 +1310,13 @@ impl StackItem {
             from_delayed: None,
             attached_source: None,
             combat_damager: None,
+            source_transform_count: None,
+            spent_colors: 0,
+            counter_name: None,
+            discarded_cost_mv: 0,
+            single_creature_target: None,
+            damaged_player: None,
+            target_changed: false,
         }
     }
 }
@@ -1237,6 +1443,19 @@ pub struct ModePrompt {
     pub paws_used: u32,
 }
 
+/// A spell that resolved with Epic (`EpicEffect`): copied at the beginning of each of its controller's upkeeps,
+/// preserving original targets, X, and modes.
+#[derive(Clone, Debug)]
+pub struct EpicSpell {
+    pub controller: Seat,
+    pub card: ObjId,
+    pub zcc: u32,
+    pub targets: Vec<Vec<Target>>,
+    pub target_zcc: Vec<Vec<u32>>,
+    pub x: i32,
+    pub modes: Vec<usize>,
+}
+
 /// Transient progress for an open `Query::Target` or `Query::Cards` prompt so `playmat-host` can expose
 /// `chosenTargets` and `"UI.right.btn.text": "Done"` when the player has met the minimum and may stop.
 #[derive(Clone, Debug, Default)]
@@ -1264,6 +1483,16 @@ impl Game {
     }
 }
 
+/// `Tawnos's Coffin`: exiled creature, attached Auras, and noted counters
+#[derive(Clone, Debug)]
+pub struct TawnosCoffinExile {
+    pub coffin: ObjId,
+    pub coffin_zcc: u32,
+    pub creature: ObjId,
+    pub auras: Vec<ObjId>,
+    pub counters: Vec<(String, i32)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Game {
     pub rng: JavaRandom,
@@ -1280,6 +1509,8 @@ pub struct Game {
     pub day: Option<bool>,
     /// the current monarch, if anyone has become the monarch
     pub monarch: Option<Seat>,
+    /// who was the monarch as the current turn began (`KnightsOfTheBlackRoseWatcher`)
+    pub monarch_at_turn_start: Option<Seat>,
     /// the player who currently has the initiative, if anyone has taken it
     pub initiative: Option<Seat>,
     /// creatures assigning no combat damage: `(ObjId, zcc, end_of_combat)`
@@ -1299,14 +1530,26 @@ pub struct Game {
     /// bottom first: the top is the last
     pub stack: Arc<Vec<StackItem>>,
     pub boosts: Arc<Vec<Boost>>,
+    /// boosts lasting until end of combat (`Duration::EndOfCombat`)
+    pub boosts_eoc: Vec<Boost>,
+    /// granted abilities lasting until end of combat (`Duration::EndOfCombat`)
+    pub grants_eoc: Vec<Grant>,
+    /// granted abilities lasting until end of `seat`'s next turn (`Duration::UntilEndOfYourNextTurn`)
+    pub grants_until_next_eot: Vec<(Seat, u32, Grant)>,
+    /// defs replaced until end of combat (`BecomesCreatureSourceEffect(..., Duration::EndOfCombat)`)
+    pub eoc_defs: Vec<(ObjId, Arc<CardDef>)>,
     /// triggered abilities waiting to be put on the stack, in the order they triggered
     pub pending: Vec<StackItem>,
     /// delayed triggers waiting for the end of combat
     pub at_end_of_combat: Vec<StackItem>,
+    /// delayed triggers waiting for `END_COMBAT_STEP_POST` (after end of combat priority: Tolarian Entrancer)
+    pub at_end_of_combat_post: Vec<StackItem>,
     /// "at the beginning of the next end step" delayed triggers
     pub at_next_end_step: Vec<StackItem>,
     /// "at the beginning of your next end step" delayed triggers: each waits for its controller's end step
     pub at_your_next_end_step: Vec<StackItem>,
+    /// "at the beginning of the next cleanup step" delayed triggers (`Thawing Glaciers`)
+    pub at_next_cleanup: Vec<StackItem>,
     /// cards' own delayed triggered abilities waiting for their events, in the order they were created
     pub delayed_triggers: Vec<DelayedTrigger>,
     /// "until your next turn, if a source would deal damage to that player or a permanent that player controls, it
@@ -1318,20 +1561,46 @@ pub struct Game {
     /// the `when_dies` triggers that only trigger when it dies under their controller's control ("when that
     /// creature dies under your control this turn"), by the trigger's source and the creature
     pub when_dies_controlled: Vec<(ObjId, ObjId, u32)>,
+    /// the `when_dies` triggers that only trigger when put into their controller's (owner's) graveyard (`Saffi Eriksdotter`)
+    pub when_dies_owned: Vec<(ObjId, ObjId, u32)>,
     /// the `when_dies` triggers with `SetTargetPointer.CARD` (points at the card in the graveyard)
     pub when_dies_card: Vec<(ObjId, ObjId, u32)>,
     /// the `when_dies` triggers with `SetTargetPointer.PERMANENT` (points at the permanent's LKI)
     pub when_dies_perm: Vec<(ObjId, ObjId, u32)>,
+    /// the `when_dies` triggers requiring a counter type on the dying creature (`Xira, the Golden Sting`)
+    pub when_dies_counter: Vec<(ObjId, ObjId, u32, String)>,
     /// haunted links (`HauntAbility`): (haunting_card, exile_zcc, haunted_creature, creature_zcc)
     pub haunting: Vec<(ObjId, u32, ObjId, u32)>,
     /// `NextSpellCastHasAbilityEffect`: (player, source, ability, filter), cleared on matching spell cast or cleanup
     pub next_spell_grants: Vec<(Seat, ObjId, AbilityDef, crate::card::Filter)>,
-    /// `EpicEffect`: (player, spell card, zcc) for spells copied at the beginning of that player's upkeep
-    pub epic_spells: Vec<(Seat, ObjId, u32)>,
+    /// `GainAbilityTurnSpellsEffect`: (player, source, ability, filter), cleared at cleanup (Yidris)
+    pub turn_spell_grants: Vec<(Seat, ObjId, AbilityDef, crate::card::Filter)>,
+    /// mana sources tapped/activated to pay for a spell on the stack: `(spell, mana_source)`
+    pub mana_paid_sources: Vec<(ObjId, ObjId)>,
+    /// delayed lose-control tap (`Magus of the Unseen`, `Ray of Command`): `(permanent, zcc, former_controller, rule)`
+    pub tap_on_lose_control: Vec<(ObjId, u32, Seat, String)>,
+    /// delayed lose-control unattach this turn (`Stolen Uniform`): `(equipment, zcc, former_controller)`
+    pub unattach_on_lose_control: Vec<(ObjId, u32, Seat)>,
+    /// delayed leaves-BF sacrifice (`Heart Wolf` EOT=true, `Animate Dead`/`Dance of the Dead` EOT=false):
+    /// `(watched, watched_zcc, sac_target, sac_zcc, controller, eot)`
+    pub delayed_leaves_sac: Vec<(ObjId, u32, ObjId, u32, Seat, bool)>,
+    /// `ChooseBlockersEffect` until end of turn / end of combat: seat choosing blockers
+    pub choose_blockers_eot: Option<Seat>,
+    pub choose_blockers_eoc: Option<Seat>,
+    /// `Melee` delayed triggers active this combat: `(source, zcc, controller)`
+    pub melee_delayed: Vec<(ObjId, u32, Seat)>,
+    /// temporary copy effects lasting until `seat`'s next turn (`Absorbing Man`): `(perm, zcc, seat, saved_def)`
+    pub copy_until_next_turn: Vec<(ObjId, u32, Seat, Arc<CardDef>)>,
+    /// `EpicEffect`: spells copied at the beginning of that player's upkeep
+    pub epic_spells: Vec<EpicSpell>,
     /// per-card game-scoped watcher counters (`get_game_watch` / `inc_game_watch`)
     pub game_watch: Vec<(String, ObjId, i32)>,
     /// "at the beginning of the next turn's upkeep" delayed triggers
     pub at_next_upkeep: Vec<StackItem>,
+    /// "at the beginning of the next combat" delayed triggers (`AtTheBeginOfCombatDelayedTriggeredAbility`)
+    pub at_next_combat: Vec<StackItem>,
+    /// "the legend rule doesn't apply to <filter>" until end of turn (`LegendRuleDoesntApplyUntilEotEffect`)
+    pub legend_rule_off_eot: Vec<(Seat, ObjId, crate::card::Filter)>,
     /// `PreventDamageAndRemoveCountersWatcher`: the sources whose `PreventDamageAndRemoveCountersEffect` removed a
     /// counter in this damage batch (cleared as the simultaneous events are handled,
     /// `DAMAGED_BATCH_COULD_HAVE_FIRED`)
@@ -1341,8 +1610,10 @@ pub struct Game {
     pub at_next_main: Vec<(String, u32, StackItem)>,
     /// cards exiled by rebound: (card, its exile zcc, owner), offered at the owner's next upkeep
     pub rebound: Vec<(ObjId, u32, Seat)>,
-    /// "when you next cast a creature spell this turn" delayed triggers: whose, the turn, and the trigger
-    pub next_creature_spell: Vec<(Seat, u32, StackItem)>,
+    /// first resolved paradigm spell per (controller, card name): (card, its exile zcc, controller, name)
+    pub paradigm: Vec<(ObjId, u32, Seat, String)>,
+    /// "when you next cast a creature spell this turn" delayed triggers: whose, the turn, the trigger, and optional filter
+    pub next_creature_spell: Vec<(Seat, u32, StackItem, crate::card::Filter)>,
     /// "when you next cast an instant or sorcery spell this turn": the player, the turn, the delayed trigger, and the
     /// spells it waits for when they aren't instants and sorceries (`CastNextSpellDelayedTriggeredAbility`'s filter)
     pub next_instant_sorcery: Vec<(Seat, u32, StackItem, Option<crate::card::Filter>)>,
@@ -1375,6 +1646,8 @@ pub struct Game {
     pub eot_effects: Vec<(EffectDef, Seat, ObjId)>,
     /// `(src, src_zcc, target, target_zcc, power, toughness)`: boosts active while `src` remains tapped
     pub while_tapped_boosts: Vec<(ObjId, u32, ObjId, u32, i32, i32)>,
+    /// `(src, src_zcc, target, target_zcc, ability)`: granted abilities active while `src` remains tapped
+    pub while_tapped_grants: Vec<(ObjId, u32, ObjId, u32, AbilityDef)>,
     /// static handlers' effects (`EffectDef::CardStatic`) that resolved, until the turn's cleanup
     pub card_statics: Vec<ResolvedStatic>,
     /// what's left of a static handler's amount (a prevention shield's), by its source and timestamp
@@ -1383,6 +1656,10 @@ pub struct Game {
     pub base_pt_until_eot: Vec<(ObjId, u32, i32, i32, u64)>,
     /// layer 7b effects worked out as they're read (`EffectDef::SetBasePtEffect` resolved)
     pub base_pt_sets: Vec<BasePtSet>,
+    /// `SetBasePtEffect` lasting until a player's next turn (`Duration::UntilYourNextTurn`)
+    pub base_pt_sets_until_turn: Vec<(Seat, BasePtSet)>,
+    /// `SetBasePtEffect` lasting until a player's next upkeep (`Duration::UntilYourNextUpkeepStep`, `Cycle of Life`)
+    pub base_pt_sets_until_upkeep: Vec<(Seat, BasePtSet)>,
     /// "prevent the next N damage that would be dealt to target …" this turn: the target, its zone change count,
     /// what's left to prevent (`i32::MAX`: all), combat damage only, the effect's source
     pub prevent_to_target: Vec<(Target, u32, i32, bool, ObjId)>,
@@ -1436,10 +1713,16 @@ pub struct Game {
     /// paying a forage cost: its rule reads "forage" (no feel-bad word for the auto-choice)
     pub foraging: std::cell::Cell<bool>,
     pub cumulative_upkeep: std::cell::Cell<bool>,
+    /// recursion guard while computing enchanted creature's toughness for `Value::Snowblind`
+    pub snowblind_guard: std::cell::Cell<bool>,
     /// the mana spent on payments so far, by kind (WUBRG, colorless): a spell's colors spent are read from it
     pub spent_tally: [u32; 6],
     /// of `spent_tally`, the mana a Treasure made
     pub spent_treasure: u32,
+    pub spent_desert: u32,
+    pub spent_cave: u32,
+    pub spent_artifact: u32,
+    pub spent_creature: u32,
     pub spent_snow: u32,
     pub spent_snow_colors: [u32; 5],
     /// of `spent_tally`, what paid a mana ability's own mana cost while paying for something else (Guild Globe's
@@ -1452,18 +1735,175 @@ pub struct Game {
     /// "prevent all combat damage a source of your choice would deal this turn": the source, its zone-change count,
     /// the turn
     pub prevent_combat_from: Vec<(ObjId, u32, u32)>,
-    /// `PreventNextDamageFromChosenSourceEffect`: `(src, zcc, only_to_seat, only_combat, gain_life, controller, turn)`
-    #[allow(clippy::type_complexity)]
-    pub prevent_next_from_chosen: Vec<(ObjId, u32, Option<Seat>, bool, bool, Seat, u32)>,
+    /// "prevent all damage a source of your choice would deal this turn" (`Burrenton Forge-Tender`)
+    pub prevent_all_from: Vec<(ObjId, u32, u32)>,
+    /// `PreventNextDamageFromChosenSourceEffect` entries
+    pub prevent_next_from_chosen: Vec<PreventNextChosen>,
     /// `PreventNextDamageFromChosenSourceToTargetEffect`: `(src, src_zcc, target, target_zcc, only_combat, turn)`
     #[allow(clippy::type_complexity)]
     pub prevent_next_from_chosen_to: Vec<(ObjId, u32, Target, u32, bool, u32)>,
+    /// `PreventNextDamageFromSourceToSourceEffect` (`Torrent of Lava`): `(src, src_zcc, target, target_zcc, remaining, turn)`
+    #[allow(clippy::type_complexity)]
+    pub prevent_next_n_from_to: Vec<(ObjId, u32, ObjId, u32, i32, u32)>,
+    /// `ShieldmageAdvocateEffect`: prevent all damage from `(src, src_zcc)` to `(target, target_zcc)` during `turn`
+    #[allow(clippy::type_complexity)]
+    pub prevent_all_from_to: Vec<(ObjId, u32, Target, u32, u32)>,
+    /// `UndiscoveredParadiseEffect`: return `(obj, zcc)` to owner's hand during `seat`'s next untap step
+    pub return_at_next_untap: Vec<(ObjId, u32, Seat)>,
+    /// `ArcumsWeathervane`: permanent supertype changes `(obj, zcc, supertype, add)`
+    pub supertype_changes: Vec<(ObjId, u32, String, bool)>,
+    /// `HuntingWildsEffect`: permanents put onto the battlefield by the most recent `SearchLibraryEffect`
+    pub last_searched_into_play: Vec<ObjId>,
     /// `SkipNextTurnSourceEffect`: seats whose next turn is skipped (one entry per turn)
     pub skip_turns: Vec<Seat>,
     /// `SkipCombatStepEffect`: `(seat, end_of_turn)` whose next combat phase is skipped
     pub skip_combat: Vec<(Seat, bool)>,
     /// `CastAsThoughItHadFlashAllEffect(Duration.EndOfTurn, filter)`: `(seat, filter, source)`
     pub flash_eot: Vec<(Seat, Filter, ObjId)>,
+    /// `PermanentsEnterBattlefieldTappedEffect(Duration.UntilYourNextTurn)`: `(controller, filter, source)`
+    pub enter_tapped_until_turn: Vec<(Seat, crate::card::Filter, ObjId)>,
+    /// `CantAttackYouAllEffect(Duration.UntilYourNextTurn)`: `(defender, filter, source)`
+    pub cant_attack_you_until_turn: Vec<(Seat, crate::card::Filter, ObjId)>,
+    /// `ChampionsOfMinasTirithEffect`: `(attacker_controller, defender)` who can't attack `defender` this combat
+    pub cant_attack_player_eoc: Vec<(Seat, Seat)>,
+    /// `JaredCarthalionTrueHeirMonarchEffect`: seats that can't become the monarch this turn
+    pub cant_become_monarch_eot: Vec<Seat>,
+    /// `ChaosDragonRestrictionEffect`: `(attacker, zcc, defender_seat)` that `attacker` can't attack (nor their planeswalkers) this combat
+    pub cant_attack_player_by_obj_eoc: Vec<(ObjId, u32, Seat)>,
+    /// `FatespinnerSkipEffect`: `(seat, kind)` to skip this turn (0 = draw, 1 = main, 2 = combat)
+    pub fatespinner_skip_eot: Vec<(Seat, u8)>,
+    /// `MeanderingTowershellEffect`: `(card_id, exile_zcc, controller, exiled_turn)` returning tapped and attacking next declare attackers
+    pub meandering_return: Vec<(ObjId, u32, Seat, u32)>,
+    /// `GideonJuraEffect`: `(opponent_seat, gideon_id, gideon_zcc, created_turn)` creatures opponent controls must attack Gideon on their next turn
+    pub gideon_must_attack: Vec<(Seat, ObjId, u32, u32)>,
+    /// `NahiriTheUnforgivingRestrictionEffect`: `(creature_id, creature_zcc, nahiri_controller)` can't attack planeswalkers/battles until next turn
+    pub nahiri_cant_attack_pw: Vec<(ObjId, u32, Seat)>,
+    /// `BiomancersFamiliarReplacementEffect`: `(creature, zcc)` adapting as though no +1/+1 counters once this turn
+    pub adapt_ignore_counters_eot: Vec<(ObjId, u32)>,
+    /// `SirensCallMustAttackEffect`: active player's creatures must attack this turn if able
+    pub active_must_attack_eot: bool,
+    /// `HarshJusticeTriggeredAbility`: `(source_card, controller)` delayed triggers active this turn
+    pub harsh_justice_eot: Vec<(ObjId, Seat)>,
+    /// `AladdinsLampEffect`: `(seat, x)` next draw replacement active this turn
+    pub aladdins_lamp_eot: Vec<(Seat, usize)>,
+    /// `MagusLuceaKaneTriggeredAbility`: `(source, source_zcc, controller)` next X spell/ability copied this turn
+    pub lucea_kane_eot: Vec<(ObjId, u32, Seat)>,
+    /// `GazeOfPainDelayedTriggeredAbility`: `(source, source_zcc, controller)` active this turn
+    pub gaze_of_pain_eot: Vec<(ObjId, u32, Seat)>,
+    /// `GlyphOfLifeTriggeredAbility`: `(wall_id, wall_zcc, glyph_source, controller)` active this turn
+    pub glyph_of_life_eot: Vec<(ObjId, u32, ObjId, Seat)>,
+    /// `GatherSpecimensReplacementEffect`: controllers taking creatures entering under opponents' control this turn
+    pub gather_specimens_eot: Vec<Seat>,
+    /// `FalseDawnManaAddEffect`: seats whose colored mana additions become white until EOT
+    pub false_dawn_add_eot: Vec<Seat>,
+    /// `FalseDawnManaSpendEffect`: seats that can spend white mana as any color until EOT
+    pub false_dawn_spend_eot: Vec<Seat>,
+    /// `DynaheirInvokerAdeptTriggeredAbility`: `(source, zcc, controller)` next 4+-mana activated ability copied this turn
+    pub dynaheir_eot: Vec<(ObjId, u32, Seat)>,
+    /// `RepeatedReverberationTriggeredAbility`: `(source, zcc, controller)` next instant/sorcery/loyalty copied twice this turn
+    pub repeated_reverb_eot: Vec<(ObjId, u32, Seat)>,
+    /// queued extra-combat attacker restrictions (`Bumi, Unleashed` = None -> land creatures only; `Last Night Together` = Some(objs))
+    pub pending_combat_restrictions: Vec<Option<Vec<(ObjId, u32)>>>,
+    /// active combat attacker restriction (`Some(None)` = land creatures only; `Some(Some(objs))` = only those objs)
+    pub active_combat_restriction: Option<Option<Vec<(ObjId, u32)>>>,
+    /// `MarshlandBloodcasterEffect`: seats that may pay life equal to MV for their next spell this turn
+    pub marshland_bloodcaster_eot: Vec<Seat>,
+    /// `CommanderLiaraPortyrCostEffect`: `(seat, amount)` spells cast from exile cost less until EOT
+    pub exile_cost_reduction_eot: Vec<(Seat, u32)>,
+    /// `CoffinQueenCreateDelayedTriggerEffect`: `(queen, queen_zcc, controller, creature, creature_zcc)`
+    pub coffin_queen_links: Vec<(ObjId, u32, Seat, ObjId, u32)>,
+    /// `RipplesOfPotentialEffect`: permanents given a counter during the most recent `proliferate`
+    pub last_proliferated: Vec<(ObjId, u32)>,
+    /// `DomriChaosBringerEffect`: seats whose next creature spell cast this turn gains riot
+    pub domri_riot_eot: Vec<Seat>,
+    /// `RevelInSilenceEffect`: seats whose opponents can't cast spells or activate loyalty abilities this turn
+    pub revel_in_silence_eot: Vec<Seat>,
+    /// `GollumObsessedStalkerWatcher`: `(gollum_controller, damaged_opponent)` pairs for this game
+    pub gollum_damaged_opponents: Vec<(Seat, Seat)>,
+    /// `FeralEncounterDelayedTriggeredAbility`: `(source, source_zcc, controller)` at beginning of next combat this turn
+    pub feral_encounter_combat: Vec<(ObjId, u32, Seat)>,
+    /// `CarpetOfFlowersTriggeredAbility`: `(source, source_zcc)` that added mana this turn
+    pub carpet_used_this_turn: Vec<(ObjId, u32)>,
+    /// `Suncleanser`: `(source, source_zcc, target_perm, target_zcc)` creature can't have counters put on it
+    pub suncleanser_perms: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `Suncleanser`: `(source, source_zcc, target_seat)` player can't get counters
+    pub suncleanser_players: Vec<(ObjId, u32, Seat)>,
+    /// `PygmyHippoEffect`: `(source, source_zcc, seat, amount)` colorless mana to add at next main phase this turn
+    pub pygmy_hippo_mana: Vec<(ObjId, u32, Seat, u32)>,
+    /// `PalaceJailerExileEffect`: `(source, source_zcc, controller)` whose exiled cards return when an opponent becomes monarch
+    pub palace_jailer_exiles: Vec<(ObjId, u32, Seat)>,
+    /// `AcidicDagger`: creatures whose combat damage to non-Wall creatures destroys them this turn
+    pub acidic_dagger_damage: Vec<(ObjId, u32)>,
+    /// `AcidicDagger`: `(target, target_zcc, source, source_zcc)` sacrifice source when target leaves this turn
+    pub acidic_dagger_leave: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `HopeOfGhirapurCantCastEffect`: `(target_player, controller)` target_player can't cast noncreature spells until controller's next turn
+    pub hope_of_ghirapur_cant_cast: Vec<(Seat, Seat)>,
+    /// `GarlandRoyalKidnapperControlEffect`: `(creature, zcc, monarch_seat, prev_controller)` reverts when monarch_seat loses monarch
+    pub garland_control: Vec<(ObjId, u32, Seat, Seat)>,
+    /// `CallForAidEffect`: `(attacker_seat, protected_player)` can't attack protected_player this turn
+    pub call_for_aid_cant_attack: Vec<(Seat, Seat)>,
+    /// `CallForAidEffect`: `(creature, zcc)` can't be sacrificed this turn
+    pub call_for_aid_cant_sac: Vec<(ObjId, u32)>,
+    /// `RideTheAvalancheAsThoughEffect`: seats whose next spell this turn has flash
+    pub ride_avalanche_flash_eot: Vec<Seat>,
+    /// `RideTheAvalancheTriggeredAbility`: `(controller, source, source_zcc)` next spell puts X +1/+1 counters on creature
+    pub ride_avalanche_counters_eot: Vec<(Seat, ObjId, u32)>,
+    /// `OgreGeargrabberEffect1`: `(equipment, eq_zcc)` unattach at end of combat
+    pub unattach_at_eoc: Vec<(ObjId, u32)>,
+    /// `SowerOfDiscord`: `(source, source_zcc, seat_a, seat_b)` chosen player pair
+    pub sower_pairs: Vec<(ObjId, u32, Seat, Seat)>,
+    /// `TheSeaDevilsTrigger`: `(controller, source, source_zcc)` active until EOT
+    pub sea_devils_eot: Vec<(Seat, ObjId, u32)>,
+    /// `ElminsterReductionEffect`: `(seat, amount)` next instant or sorcery spell costs `{amount}` less this turn
+    pub elminster_reduction_eot: Vec<(Seat, u32)>,
+    /// `VodalianWarMachineWatcher`: `(war_machine, wm_zcc, merfolk, m_zcc)` tapped this turn for abilities
+    pub vodalian_merfolk_eot: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `Tetravus` / `Tombstone Stairwell`: `(source, source_zcc, token_id, token_zcc)` linked tokens
+    pub linked_tokens: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `PanopticProjektorEffect`: seats whose next face-down creature spell this turn costs `{3}` less
+    pub panoptic_discount_eot: Vec<Seat>,
+    /// `NoctisHeirApparentExileEffect`: `(noctis, zcc, owner)` returning tapped and attacking at next declare attackers
+    pub noctis_returns: Vec<(ObjId, u32, Seat)>,
+    /// `Arboria`: seats that cast a spell or had a nontoken permanent enter on their last turn
+    pub arboria_acted_last_turn: Vec<Seat>,
+    /// `JaceMultiverseArchitect`: `(opponent, controller)` opponent's creatures can't attack controller's Jaces this turn
+    pub jace_cant_attack_eot: Vec<(Seat, Seat)>,
+    /// `RingOfMarufEffect`: seats whose next draw this turn is replaced (skipped in 2p no-sideboard game)
+    pub ring_of_maruf_eot: Vec<Seat>,
+    /// `ChannelEffect`: seats that may pay 1 life for `{C}` until end of turn
+    pub channel_eot: Vec<Seat>,
+    /// `AraumiOfTheDeadTideEffect`: `(card, zcc)` graveyard creatures granted encore until EOT
+    pub araumi_encore_eot: Vec<(ObjId, u32)>,
+    /// `FoodChain`: mana value of last permanent exiled for `ExileControlledPermanentCost`
+    pub last_exiled_cost_mv: u32,
+    /// `ZygonInfiltrator`: `(zygon, z_zcc, target, t_zcc)` copies active while target remains tapped
+    pub zygon_copies: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `WhipgrassEntangler`: `(creature, zcc)` taxed `{1}` per Cleric to attack/block until EOT
+    pub whipgrass_tax_eot: Vec<(ObjId, u32)>,
+    /// `SoulSculptor`: `(creature, zcc)` turned into enchantment losing all abilities until a creature spell is cast
+    pub soul_sculptor: Vec<(ObjId, u32)>,
+    /// `AssimilationAegis`: `(equipment, e_zcc, creature, c_zcc)` copies active while attached
+    pub aegis_copies: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `AquamorphEntity`: `(id, zcc, power, toughness)` chosen base P/T
+    pub aquamorph_pt: Vec<(ObjId, u32, i32, i32)>,
+    /// `OptimusPrime`: `(bolstered, b_zcc, optimus, o_zcc, controller)` convert on combat damage to player EOT
+    pub optimus_convert_eot: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `GiantOyster`: `(oyster, o_zcc, target, t_zcc, controller)`
+    pub giant_oyster: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `Seraph`: `(seraph, s_zcc, returned, r_zcc, controller)`
+    pub seraph_links: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `UltimaOriginOfOblivion`: `(land, l_zcc)` blighted lands
+    pub ultima_blighted: Vec<(ObjId, u32)>,
+    /// `MoraugFuryOfAkoum`: `(controller, moraug, zcc)` pending untap delayed trigger at next extra combat
+    pub moraug_untap_combats: Vec<(Seat, ObjId, u32)>,
+    /// `CantAttackBlockTargetEffect(Duration.WhileControlled)`: `(target, target_zcc, src, src_zcc, controller)`
+    pub cant_attack_block_while_controlled: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `SpellsCostIncreasingUntilYourNextTurnEffect`: `(controller, amount, filter, who, source)`
+    pub cost_increases_until_turn: Vec<(Seat, u32, crate::card::Filter, String, ObjId)>,
+    /// counters to remove at end of turn (`DistributeCountersEffect.withRemoveAtEndOfTurn`): `(obj, zcc, counter, n)`
+    pub remove_counters_at_eot: Vec<(ObjId, u32, String, i32)>,
+    /// delayed triggers waiting for a player's next draw step (`UnlessPaysDelayedEffect`)
+    pub at_next_draw: Vec<(Option<Seat>, StackItem)>,
     /// `MaximumHandSizeControllerEffect(Duration.UntilYourNextTurn)`: `(affected, mod_kind, amount, source_controller)`
     pub max_hand_mods: Vec<(Seat, String, i32, Seat)>,
     /// "players can't gain life this turn" (Skullcrack): the turn it was said
@@ -1483,6 +1923,99 @@ pub struct Game {
     pub color_overrides: Vec<(ObjId, u32, Vec<crate::card::Color>, bool, bool)>,
     /// `GoadTargetEffect`: `(target, zcc, goader_seat)` — expires at start of `goader_seat`'s next turn
     pub goaded: Vec<(ObjId, u32, Seat)>,
+    /// `GoadTargetUntilSourceLeavesEffect`: `(target, target_zcc, source, source_zcc, goader_seat)`
+    pub goaded_until_source_leaves: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `RendmawCreakingNestEffect`: `(target, zcc, goader_seat)` goaded for the rest of the game
+    pub goaded_forever: Vec<(ObjId, u32, Seat)>,
+    /// `GhostArkEffect`: `(card_id, zcc, cost)` cards in graveyard granted unearth until end of turn
+    pub granted_unearth_eot: Vec<(ObjId, u32, String)>,
+    /// `NukaNukeLauncherDelayedTriggeredAbility`: `(src, src_zcc, controller, victim, victim_turn_seen)`
+    pub nuka_nuke_traps: Vec<(ObjId, u32, Seat, Seat, bool)>,
+    /// `CurseClothWrappingsEffect`: `(card_id, zcc)` cards in graveyard granted embalm until end of turn
+    pub granted_embalm_eot: Vec<(ObjId, u32)>,
+    /// `AutumnWillowEffect`: `(permanent, zcc, allowed_player)` may target as though without shroud until EOT
+    pub shroud_ignored_for: Vec<(ObjId, u32, Seat)>,
+    /// `ConjurersBanEffect`: `(until_turn_of_seat, card_name)` cannot be cast or played
+    pub cant_play_or_cast_named_until_turn: Vec<(Seat, String)>,
+    /// `CreateDelayedManaTriggerEffect`: `(subtype, color, only_controller)` until end of turn
+    pub delayed_mana_triggers: Vec<(String, String, Option<Seat>)>,
+    /// `CantPhaseOutTargetUntilYourNextUpkeepEffect`: `(target, zcc, controller)` until controller's next upkeep
+    pub cant_phase_out_until_next_upkeep: Vec<(ObjId, u32, Seat)>,
+    /// `ConspireAbility` granted by static effects: `(spell_id, zcc)` pairs paid as conspire
+    pub conspired_granted: Vec<(ObjId, u32)>,
+    /// `AeonEngineEffect`: turn order proceeds counterclockwise when true
+    pub reverse_turn_order: bool,
+    /// `OrCost` branch index chosen when paying a spell/ability's `OrCost`: `(source_id, zcc, branch_index)`
+    pub or_cost_chosen: Vec<(ObjId, u32, usize)>,
+    /// `TheNinthDoctorEffect`: extra upkeep steps queued after the current upkeep step
+    pub extra_upkeeps_after_step: Vec<Seat>,
+    /// `ObekaSplitterOfSecondsEffect`: extra upkeep phases queued after `phase`
+    pub extra_upkeeps_after_phase: Vec<(Seat, Step)>,
+    /// `GluttonousHellkiteDynamicValue`: number of permanents sacrificed by source's `SacrificeAllEffect`
+    pub sacrificed_by_source: Vec<(ObjId, i32)>,
+    /// `IllusionOfChoiceEffect`: `(controller, turn)` chooses how each player votes this turn
+    pub illusion_of_choice: Option<(Seat, u32)>,
+    /// `HarvestMageEffect`: seats whose tapped lands produce 1 mana of any color instead until EOT
+    pub harvest_mage_eot: Vec<Seat>,
+    /// internal flag set while `EmbalmEffect` (not eternalize) is creating its token copy
+    pub creating_embalm_token: bool,
+    /// `(source_id, source_zcc, seat)` ignoring source's static restriction until EOT (`Lost in Thought`, `Volrath's Curse`, `Damping Engine`)
+    pub ignored_sources_eot: Vec<(ObjId, u32, Seat)>,
+    /// last permanent untapped to pay an `UntapTargetCost` (`Benthic Explorers`)
+    pub last_untapped_cost: Option<ObjId>,
+    /// `(card_id, zcc)` put into a graveyard from a library this turn (`The Fourteenth Doctor`)
+    pub library_to_gy_this_turn: Vec<(ObjId, u32)>,
+    /// `(source_id, source_zcc, exiled_card)` returned to owner's hand when source leaves (`Intellect Devourer`)
+    pub exiled_until_leaves_hand: Vec<(ObjId, u32, ObjId)>,
+    /// `ZevlorElturelExileTriggeredAbility`: `(controller, source)` waiting for next single-opponent-target instant/sorcery EOT
+    pub zevlor_delayed_eot: Vec<(Seat, ObjId)>,
+    /// `DualNature`: `(dual_nature_id, dn_zcc, token_id, token_zcc)`
+    pub dual_nature_tokens: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `ChissGoriaForgeTyrantWatcher`: `(chiss_goria_id, turn)` already cast 1 artifact spell from exile
+    pub chiss_goria_cast_used: Vec<(ObjId, u32)>,
+    /// `AvatarAangWatcher`: `(seat, bitmask)` where 1=water, 2=earth, 4=fire, 8=air this turn
+    pub bending_this_turn: Vec<(Seat, u8)>,
+    /// `GuardianAngel`: `CLEANUP_STEP_PRE` delayed trigger triggers a priority pass in `Step::Cleanup`
+    pub guardian_angel_cleanup: bool,
+    /// `Camouflage`: defending players assign blockers to random piles this turn
+    pub camouflage_eot: bool,
+    /// `Master Warcraft`: seat choosing attackers this turn
+    pub choose_attackers_eot: Option<Seat>,
+    /// `Chorus of the Conclave`: `(spell_id, zcc, extra_counters)` paid when casting a creature spell
+    pub chorus_extra_counters: Vec<(ObjId, u32, i32)>,
+    /// `Coram, the Undertaker`: `(coram_id, zcc)` used to play a land / cast a spell from graveyard this turn
+    pub coram_used_land: Vec<(ObjId, u32)>,
+    pub coram_used_spell: Vec<(ObjId, u32)>,
+    /// `Cyclopean Tomb`: seats with persistent upkeep triggers removing all mire counters from a land
+    pub cyclopean_tomb_upkeeps: Vec<Seat>,
+    /// `Apex Observatory`: `(seat, card_type)` next spell of that type cast this turn is free
+    pub apex_free_cast_eot: Vec<(Seat, CardType)>,
+    /// `Grell Philosopher`: `(seat, artifact_id, artifact_zcc)` Horrors controlled by `seat` gain its activated abilities EOT
+    pub grell_grants_eot: Vec<(Seat, ObjId, u32)>,
+    /// `Leonin Arbiter`: `(arbiter_id, arbiter_zcc, seat)` paid `{2}` to ignore cant-search EOT
+    pub leonin_paid_eot: Vec<(ObjId, u32, Seat)>,
+    /// `Krovikan Vampire`: `(vampire_id, vampire_zcc, victim_id, victim_zcc)` dealt damage by vampire and died this turn
+    pub krovikan_died: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `Kaya, Spirits' Justice`: most recent batch of exiled creature cards
+    pub kaya_exiled_creatures: Vec<ObjId>,
+    /// `Martyrdom`: `(dest_creature, dest_zcc, protected_target, amount)` redirect next 1 damage EOT
+    pub martyrdom_redirects: Vec<(ObjId, u32, Target, i32)>,
+    /// `Quicksilver Elemental`: `(source_id, source_zcc, target_id, target_zcc)` EOT activated abilities grant
+    pub quicksilver_grants_eot: Vec<(ObjId, u32, ObjId, u32)>,
+    /// `Savage Summoning`: seats whose next creature spell this turn has flash, uncounterable, +1/+1 counter
+    pub savage_summoning_eot: Vec<Seat>,
+    /// `Sen Triplets`: `(controller, opponent)` opponent can't cast/activate EOT, controller may play from opp hand
+    pub sen_triplets_eot: Vec<(Seat, Seat)>,
+    /// `Share the Spoils`: `(src, src_zcc, seat)` already played 1 exiled card this turn
+    pub share_spoils_used: Vec<(ObjId, u32, Seat)>,
+    /// `Takklemaggot`: `(src, src_zcc, cursed_player)` non-Aura Takklemaggot dealing 1 damage on cursed player's upkeep
+    pub takklemaggot_curse: Vec<(ObjId, u32, Seat)>,
+    /// `Tawnos's Coffin`: exiled creature, attached Auras, and noted counters until coffin leaves or untaps
+    pub tawnos_coffins: Vec<TawnosCoffinExile>,
+    /// `Xanathar, Guild Kingpin`: `(controller, opponent)` opp can't cast spells EOT, ctrl may play top of opp library
+    pub xanathar_eot: Vec<(Seat, Seat)>,
+    /// `AttackedLastCombatWatcher` (`Territorial Hellkite`): `(attacker, zcc, controller, defending_seat)`
+    pub hellkite_last_attacked: Vec<(ObjId, u32, Seat, Seat)>,
     /// each name `ChooseACardNameEffect` chose, by its source (Java's `sourceId + INFO_KEY` state value, which outlives
     /// the object: Comply's "until your next turn" reads it once the spell is gone), the latest last
     pub names_chosen: Vec<(ObjId, String)>,
@@ -1543,6 +2076,8 @@ pub struct Game {
     pub owed_replacement_choices: std::cell::RefCell<Vec<Seat>>,
     /// what the event triggers are checked for now is (`NumberOfTriggersEvent`'s entered and died permanents)
     pub trigger_cause: Option<TriggerCause>,
+    /// the attacking creature currently being checked for attack triggers (`AradeshEnlistedCondition`)
+    pub current_attacker: Option<ObjId>,
     /// the replacement effects already applied to damage being redirected (`event.getAppliedEffects()` passed to
     /// `Permanent.damage`), for the next `deal_damage`'s event
     pub damage_applied: Option<Vec<ObjId>>,
@@ -1550,6 +2085,9 @@ pub struct Game {
     pub redirected_life: Vec<i32>,
     /// the turn a resolving `ExileUncastCreaturesEffect` works until its end (Mistcaller)
     pub exile_uncast_turn: Option<u32>,
+    /// target an Aura spell is entering attached to (CR 303.4f), consumed right after `move_to(Battlefield)` so
+    /// ETB triggers with `Condition::AttachedMatches` (e.g. `Ray of Frost`) see the attachment
+    pub entering_attach: Option<Target>,
     /// a card entering whose replacement effects see it as it was (Enduring Glimmer's return: Java's type effect
     /// applies once it's there, so "creatures enter tapped" still taps it)
     pub enters_as: Option<(ObjId, Arc<CardDef>)>,
@@ -1561,6 +2099,10 @@ pub struct Game {
     pub extra_turn_lose: Vec<(usize, ObjId, u32)>,
     /// set for the current turn if it was an extra turn with `lose_at_end` (`AddExtraTurnControllerEffect(true)`)
     pub current_turn_lose: Option<(ObjId, u32)>,
+    /// extra-turn modifier tags (`(index in extra_turns, tag)`): `"no_damage_prevention"`, `"no_power_up"`
+    pub extra_turn_mods: Vec<(usize, String)>,
+    /// active extra-turn modifier tags for the current turn
+    pub active_extra_turn_mods: Vec<String>,
     /// while extra turns are taken, the player whose turn in the normal order they came after: the normal order goes
     /// on from them (`GameImpl.playExtraTurns`, then `playerList.getNext`)
     pub extra_turns_after: Option<Seat>,
@@ -1570,10 +2112,15 @@ pub struct Game {
     pub controlled_by: Vec<(Seat, Seat)>,
     /// "at the beginning of your first upkeep" delayed triggers (Devourer of Destiny's), each its controller's
     pub at_first_upkeep: Vec<StackItem>,
+    /// Chancellor of the Annex delayed triggers waiting for each opponent's first spell: `(opponent, controller, card, zcc)`
+    pub chancellor_annex: Vec<(Seat, Seat, ObjId, u32)>,
     pub grants: Arc<Vec<Grant>>,
     /// what conditional mana an effect made can be spent on (`AddConditionalManaEffect`'s ability): a
     /// `conditional_pool` entry names it by `rules::EFFECT_MANA` plus its place here
     pub effect_mana: Arc<Vec<AbilityDef>>,
+    /// `conditional_pool` indices (`rules::EFFECT_MANA + k`) that aren't lost as steps and phases end until end of turn
+    /// (`Karn, Legacy Reforged`)
+    pub eot_conditional_mana: Vec<usize>,
     /// abilities lost until end of turn: (permanent, its zcc, the ability, the turn)
     pub lost_until_eot: Vec<(ObjId, u32, AbilityDef, u32)>,
     /// abilities lost until a player's next turn (`LoseAbilityTargetEffect(…, Duration.UntilYourNextTurn)`: Mu
@@ -1587,6 +2134,10 @@ pub struct Game {
     /// zcc, the player whose turn ends it, and what it was before: its card, the card it goes back to as it leaves,
     /// its base power and toughness and their timestamp)
     pub animated_until_turn_of: Vec<AnimatedUntil>,
+    /// permanents transformed by `BecomesCreatureTargetEffect(..., Duration::UntilSourceLeaves)` (Kitesail Larcenist)
+    pub animated_until_source_leaves: Vec<AnimatedUntilSourceLeaves>,
+    /// game-long record of `(source, player_seat)` where `source` dealt damage to `player_seat` (`DiseasedVerminWatcher`)
+    pub damaged_players_ever: Vec<(ObjId, Seat)>,
     /// what made a permanent block this turn if able, with the permanent's zone change count (its hint names it)
     pub must_block_from: Vec<(ObjId, u32, ObjId)>,
     /// the game log's lines as Java writes them (`informPlayers`), while it's kept (replays and the AI's copy compare
@@ -1620,10 +2171,17 @@ pub struct Game {
     pub combat_damage_sources: Vec<(ObjId, u32)>,
     /// the creatures that attacked this turn, as they were (`AttackedThisTurnWatcher.getAttackedThisTurnCreatures`)
     pub attacked_this_turn: Vec<(ObjId, u32)>,
+    /// creatures that attacked during each player's last turn (`AttackedLastTurnWatcher`)
+    pub attacked_last_turn: Vec<(Seat, Vec<(ObjId, u32)>)>,
     /// the permanents each player put one or more +1/+1 counters on this turn, as they were (Kid Loki's watcher)
     pub p1p1_put_this_turn: Vec<(Seat, ObjId, u32)>,
     /// the cards discarded this turn, as the cards they became in the graveyard (`MayhemWatcher`)
     pub discarded_this_turn: Vec<(ObjId, u32)>,
+    /// cards milled into a graveyard this turn (`CardsMilledWatcher`, `MilledThisTurnPredicate`)
+    pub milled_this_turn: Vec<(ObjId, u32)>,
+    /// reflexive triggers attached to active regeneration shields (`RegenerateSourceWithReflexiveEffect`)
+    #[allow(clippy::type_complexity)]
+    pub regen_reflexives: Vec<(ObjId, u32, Seat, Vec<EffectDef>, Vec<Vec<Target>>, Vec<Vec<u32>>, String)>,
     /// the players whose lands have all basic land types until end of turn (Energybending)
     pub all_basics_until_eot: Vec<Seat>,
     /// subtypes permanents have until end of turn (Sarkhan, Dragon Ascendant's "becomes a Dragon"): the permanent,
@@ -1641,6 +2199,9 @@ pub struct Game {
     /// source (its zone change count) stays on the battlefield under the controller it had (`Some`,
     /// `WhileControlled`), or (None, `DontUntapAsLongAsSourceTappedEffect`) while the source stays tapped
     pub dont_untap_while: Vec<(ObjId, u32, ObjId, u32, Option<Seat>)>,
+    /// `DontUntapInControllersUntapStepTargetEffect(Duration.WhileOnBattlefield)`: target doesn't untap while its
+    /// source remains on the battlefield regardless of tapped state or controller (Neko-Te, Somnophore, Origin of Iron Man)
+    pub dont_untap_while_bf: Vec<(ObjId, u32, ObjId, u32)>,
     /// `CanBlockAdditionalCreatureTargetEffect` this turn: the creature, its zone change count, how many more it can
     /// block (0: any number)
     pub extra_blocks: Vec<(ObjId, u32, i32)>,
@@ -1655,6 +2216,8 @@ pub struct Game {
     pub resume_step: Option<Step>,
     /// this turn's own combat phase is over (`FirstCombatPhaseCondition`: an extra one doesn't count)
     pub combat_phase_done: bool,
+    /// an additional end step has already been entered this turn (Y'shtola Rhul: "if it's the first end step")
+    pub extra_end_step_done: bool,
     /// `DontUntapInControllersUntapStepAllEffect` until your next turn: its controller, "you" or "any", the filter,
     /// the source and the turn it resolved; it applies in the next untap step of that player's turn
     pub dont_untap_next: Vec<(Seat, String, Filter, ObjId, u32)>,
@@ -1662,6 +2225,8 @@ pub struct Game {
     pub attacks_if_able_next: Vec<(Seat, Filter, ObjId)>,
     /// triggered abilities with a limit each turn that triggered this turn: source, its zone changes, ability index
     pub triggered_this_turn: Vec<(ObjId, u32, usize)>,
+    /// triggered abilities with a limit each game that triggered: source, its zone changes, ability index
+    pub triggered_this_game: Vec<(ObjId, u32, usize)>,
     /// the Career timed twists that have triggered (`crate::career`, once each game): their source and ability index
     pub career_fired: Vec<(ObjId, usize)>,
     /// while triggered abilities go on the stack: what their targets trigger (ward, valiant), which Java's
@@ -1670,6 +2235,9 @@ pub struct Game {
     /// permanents sacrificed together: where in `pending` the next one's sacrifice triggers go (before what their
     /// leaving triggers)
     pub sac_insert: Option<usize>,
+    /// set by `put_cards(..., BattlefieldTapped)` so `enter_battlefield` marks the permanent tapped before
+    /// `EventType::EntersBattlefield` replacements (`EnterUntappedAllEffect`) run
+    pub entering_tapped: bool,
     /// the cards an effect is putting onto the battlefield at once, in order (they see each other enter)
     pub entering_together: Vec<ObjId>,
     /// the color the last "any color" mana was made in without asking (one color owed): Java asks it
@@ -1702,15 +2270,17 @@ pub struct Game {
     /// cards to return now: their exiling permanent left (`OnLeaveReturnExiledAbility`, which uses no stack), with
     /// the seat whose trigger that is
     pub returning: Vec<(Seat, ObjId)>,
-    /// damage permanents were dealt since triggers were last checked, in order, and whether it was combat damage
+    /// damage permanents were dealt since triggers were last checked, in order, combat flag, and excess damage
     /// (`DAMAGED_BATCH_FOR_ONE_PERMANENT`)
-    pub damaged_batch: Vec<(ObjId, i32, bool)>,
+    pub damaged_batch: Vec<(ObjId, i32, bool, i32)>,
     /// damage players were dealt since triggers were last checked: source, player, amount, combat
     /// (`DAMAGED_BATCH_FOR_ONE_PLAYER`)
     pub player_damage_batch: Vec<(ObjId, Seat, i32, bool)>,
     /// damage dealt since triggers were last checked: source, amount, combat, and the controller of the source when
     /// it's a spell (`DAMAGED_BATCH_BY_SOURCE`)
     pub source_damage_batch: Vec<(ObjId, i32, bool, Option<Seat>)>,
+    /// damage dealt to creatures since triggers were last checked: source, amount, combat (`DealsDamageToOneOrMoreCreatures`)
+    pub source_creature_damage_batch: Vec<(ObjId, i32, bool)>,
     /// mana abilities activated so far: each one's damage is its own batch (`processManaAction`)
     pub mana_batch: u64,
     /// "opponents are dealt noncombat damage" sources that triggered, with the mana batch they triggered in
@@ -1775,6 +2345,7 @@ pub struct Game {
 pub struct SpellSeen {
     pub caster: Seat,
     pub card: ObjId,
+    pub card_zcc: u32,
     pub from: Option<Zone>,
     pub creature: bool,
     /// artifact, legendary or Saga (`HistoricPredicate`)
@@ -1852,12 +2423,104 @@ pub struct TurnWatch {
     pub sacrificed: Vec<(Seat, bool)>,
     /// `CardsLeftGraveyardWatcher`: the owner of each card that left a graveyard
     pub left_graveyard: Vec<Seat>,
+    /// `RamsesAssassinLordWatcher`: `(defending_player, attacker_controller)` pairs attacked by an Assassin this turn
+    pub attacked_by_assassin: Vec<(Seat, Seat)>,
+    /// `ParadoxHazeWatcher`: whether an upkeep step has already ended this turn
+    pub had_upkeep: bool,
+    /// `PowerSurgeWatcher`: number of untapped lands active player controlled at the beginning of this turn
+    pub untapped_lands_at_turn_start: i32,
+    /// `MindstormCrownWatcher`: number of cards active player had in hand at the beginning of this turn
+    pub active_hand_at_turn_start: usize,
+    /// `SpiderMan2099Watcher`: seats that played a land or cast a spell from a non-hand zone this turn
+    pub played_from_non_hand: Vec<Seat>,
+    /// `DesolationWatcher`: seats that tapped a land for mana this turn
+    pub tapped_land_for_mana_this_turn: Vec<Seat>,
+    /// `KadenaSlinkingSorcererWatcher`: seats that cast a face-down creature spell this turn
+    pub cast_face_down_creature: Vec<Seat>,
+    /// `SilumgarScavengerExploitedWatcher`: `(creature, zcc)` exploited this turn
+    pub exploited_creatures: Vec<(ObjId, u32)>,
+    /// `Kalamax`: instant spells cast this turn, one entry per cast
+    pub instants_cast: Vec<Seat>,
+    /// `StaticAlternativeCostEffect { once_each_turn: true }`: `(source, zcc)` used this turn
+    pub used_alt_cost_sources: Vec<(ObjId, u32)>,
+    /// `ForetoldWatcher`: seats that foretold a card this turn
+    pub foretold_this_turn: Vec<Seat>,
+    /// `SentinelTowerWatcher`: total instant and sorcery spells cast this turn
+    pub instants_sorceries_cast: i32,
+    /// `Dargo`: seats that sacrificed an artifact or creature this turn (one entry per sacrifice)
+    pub artifacts_or_creatures_sacrificed: Vec<Seat>,
+    /// `TaleOfKataraAndTophWatcher`: `(creature, zcc)` tapped this turn
+    pub tapped_creatures: Vec<(ObjId, u32)>,
+    /// `ElvishRefuelerWatcher`: seats that activated an exhaust ability this turn
+    pub exhaust_activated: Vec<Seat>,
+    /// `AnheloThePainterWatcher`: seats that cast an instant or sorcery spell this turn
+    pub instant_or_sorcery_cast_by: Vec<Seat>,
+    /// `AdvancingTheSpiritWatcher`: seats that activated a power-up ability this turn
+    pub powerup_activated: Vec<Seat>,
+    /// `MightyServantOfLeukOWatcher`: `(vehicle, zcc)` already crewed this turn
+    pub crewed_vehicles: Vec<(ObjId, u32)>,
+    /// `AlaniaDivergentStormWatcher`: seats that cast an instant, sorcery, or Otter spell this turn
+    pub instant_cast_by: Vec<Seat>,
+    pub sorcery_cast_by: Vec<Seat>,
+    pub otter_cast_by: Vec<Seat>,
+    /// `ZurzothChaosRiderDrawAbility`: seats that already drew a card this turn
+    pub drew_card_this_turn: Vec<Seat>,
+    /// `Erayo`: total spells cast this turn (all players)
+    pub total_spells_cast_turn: i32,
+    /// `ErayosEssence`: seats that have cast a spell this turn
+    pub cast_spell_this_turn: Vec<Seat>,
+    /// `ProfessorHojoWatcher`: seats that already activated an ability targeting own creature this turn
+    pub hojo_activated: Vec<Seat>,
+    /// `MoraugFuryOfAkoumWatcher`: attack count per `(creature, zcc)` this turn
+    pub creature_attack_count: Vec<(ObjId, u32)>,
+    /// `TheTwelfthDoctorWatcher`: seats that cast a spell from non-hand this turn
+    pub cast_from_non_hand: Vec<Seat>,
+    /// `TheFourthDoctorWatcher`: seats that played a historic card from top of library this turn
+    pub fourth_doctor_used: Vec<Seat>,
+    /// `Arboria`: whether active player cast a spell or had a nontoken permanent enter this turn
+    pub active_acted_for_arboria: bool,
+    /// `SurveilWatcher`: `(card, zcc, seat)` cards put into graveyard by surveil this turn
+    pub surveilled_to_gy: Vec<(ObjId, u32, Seat)>,
+    /// `BlockedAttackerWatcher`: `(blocker, b_zcc, attacker, a_zcc, attacker_ctrl)` pairs this turn
+    pub blocked_pairs: Vec<(ObjId, u32, ObjId, u32, Seat)>,
+    /// `BellBorcaSpectralSergeantWatcher`: greatest MV among face-up cards put into exile this turn
+    pub max_exiled_mv_this_turn: i32,
+    /// `CaptainAmericaLivingLegendWatcher`: tapped count per `(obj, zcc)` this turn
+    pub tapped_count: Vec<(ObjId, u32)>,
+    /// `TheHolodeckWatcher`: `(holodeck, zcc)` used this turn
+    pub holodeck_used: Vec<(ObjId, u32)>,
     /// `DiscardedCardWatcher`: who discarded, once a card
     pub discarded: Vec<Seat>,
     /// who discarded one or more cards together, once each `DISCARDED_CARDS` event (Rielle's watcher)
     pub discard_batches: Vec<Seat>,
     /// `ScryOrSurveilWatcher`: who scried or surveilled
     pub scried: Vec<Seat>,
+    /// `InvestigatedWatcher`: who investigated this turn (`Erdwal Illuminator`)
+    pub investigated: Vec<Seat>,
+    /// `RasputinDreamweaverWatcher`: permanents that started this turn untapped
+    pub started_untapped: Vec<ObjId>,
+    /// `ChurningReservoirWatcher`: an oil counter was removed this turn, or a permanent with an oil counter died
+    pub oil_removed: bool,
+    pub oil_died: Vec<Seat>,
+    /// `SyrixCarrierOfTheFlameCondition`: owners whose creature card left their graveyard this turn
+    pub creature_left_gy: Vec<Seat>,
+    /// `TheSpaceFamilyGoblinsonWatcher`: who rolled a die this turn (one entry per roll)
+    pub dice_rolled: Vec<Seat>,
+    /// `FacedDilemmaWatcher`: who faced a dilemma this turn (one entry per dilemma, CR 700.17)
+    pub faced_dilemma: Vec<Seat>,
+    /// `SpinyStarfishWatcher`: `(obj, zcc)` each time a permanent regenerated this turn
+    pub regenerated: Vec<(ObjId, u32)>,
+    /// `JandorsRingWatcher`: cards drawn this turn
+    pub drawn_cards: Vec<ObjId>,
+    /// `JabarisInfluenceWatcher`: `(attacker, zcc, defender)` declared attacking this turn
+    pub attacked_player: Vec<(ObjId, u32, Seat)>,
+    /// `EldaConjurerofSpectacleWatcher`: who cast a nonlegendary creature spell this turn
+    pub nonlegendary_creatures_cast: Vec<Seat>,
+    /// `CaptainNghathrodWatcher` / `GhostOfRamirezDePietroWatcher`: `(card, zcc)` put into graveyard from library or discarded this turn
+    pub library_to_gy_cards: Vec<(ObjId, u32)>,
+    pub discarded_cards: Vec<(ObjId, u32)>,
+    /// `CreatedTokenWatcher`: `(controller, subtype)` for tokens created this turn
+    pub tokens_created_subtypes: Vec<(Seat, String)>,
     /// `CardsPutIntoGraveyardWatcher`: each card put into a graveyard, its zone-change count there, and whether it
     /// came from the battlefield
     pub to_graveyard: Vec<(ObjId, u32, bool)>,
@@ -1920,10 +2583,32 @@ pub struct TurnWatch {
     pub surveiled: Vec<Seat>,
     /// `SACRIFICED_PERMANENT`: who sacrificed, and the permanent as it was (the card or token it became, its count)
     pub sacrificed_objs: Vec<(Seat, ObjId, u32)>,
+    /// `SACRIFICED_PERMANENT`: who sacrificed, and the subtypes it had on the battlefield (Briarbridge Patrol)
+    pub sacrificed_subtypes: Vec<(Seat, Vec<String>)>,
     /// `ACTIVATED_ABILITY` of a loyalty ability: who activated it, once each (Kiora of Salt and Sand's watcher)
     pub loyalty_activated: Vec<Seat>,
     /// `ACTIVATED_ABILITY` of a cycling ability: who cycled which card, in order (Valiant Rescuer's watcher)
     pub cycled: Vec<(Seat, ObjId)>,
+    /// creatures that fought this turn (`BoxingRingWatcher`)
+    pub fought_this_turn: Vec<ObjId>,
+    /// attackers that enlisted a creature this combat (`AradeshEnlistWatcher`)
+    pub enlisted_this_combat: Vec<(ObjId, u32)>,
+    /// players who searched their own library this turn (`ArchiveTrapWatcher`)
+    pub searched_own_library: Vec<Seat>,
+    /// players whose noncreature permanent was destroyed this turn by an opponent's spell or ability (`CobraTrapWatcher`)
+    pub noncreature_destroyed_by_opponent: Vec<Seat>,
+    /// players whose creature spell was countered this turn by an opponent's spell or ability (`SummoningTrapWatcher`)
+    pub creature_spell_countered_by_opponent: Vec<Seat>,
+    /// attackers declared in the most recent combat (`AttackingBlockingDelayedWatcher`)
+    pub attackers_combat: Vec<ObjId>,
+    /// blockers declared in the most recent combat (`AttackingBlockingDelayedWatcher`)
+    pub blockers_combat: Vec<ObjId>,
+    /// life lost via `BloodTributeLoseLifeEffect`, keyed by source `ObjId`
+    pub blood_tribute_lost: Vec<(ObjId, i32)>,
+    /// players who cast a spell from a graveyard or activated an ability of a card in a graveyard this turn (`LaboratoryDrudgeWatcher`)
+    pub used_graveyard: Vec<Seat>,
+    /// controlled modified creature count as spell `(id, zcc)` was cast (`ControlledModifiedCreatureAsSpellCastWatcher`)
+    pub modified_at_cast: Vec<(ObjId, u32, i32)>,
 }
 
 /// One damage event a `TurnWatch` keeps: the source as it was and its controller then, what was dealt damage (a
@@ -1937,6 +2622,7 @@ pub struct DamageSeen {
     pub to_zcc: u32,
     pub amount: i32,
     pub combat: bool,
+    pub to_creature: bool,
     /// damage to a permanent beyond what was lethal to it as it was dealt (`DamagedEvent.getExcess`: past its
     /// toughness less its damage, 1 from a deathtouch source, its loyalty or defense); 0 or less for none, and for
     /// a player
@@ -1959,6 +2645,10 @@ pub struct LeftSeen {
     pub died: bool,
     /// the counters it had, by name
     pub counters: Vec<(String, i32)>,
+    /// whether it was attacking as it left the battlefield (`TargetWasAttackingCondition`)
+    pub attacking: bool,
+    /// its toughness as it left the battlefield (`ColfenorTheLastYewTargetAdjuster`)
+    pub toughness: i32,
 }
 
 impl Game {
@@ -2001,13 +2691,56 @@ impl Game {
     }
 
     pub fn has_supertype(&self, id: ObjId, s: &str) -> bool {
+        thread_local! {
+            static SUPERTYPE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let o = self.obj(id);
-        o.def.supertypes.iter().any(|x| x == s)
+        let mut has = o.def.supertypes.iter().any(|x| x == s)
             || (s == "LEGENDARY"
                 && o.zone == Zone::Battlefield
                 && o.ring_bearer
                 && self.player(o.controller).tempted_count >= 1)
-            || (o.zone == Zone::Battlefield && crate::rules::cards::has_supertype(self, id, s))
+            || (o.zone == Zone::Battlefield && crate::rules::cards::has_supertype(self, id, s));
+        if SUPERTYPE_BUSY.with(|b| b.get()) {
+            return has;
+        }
+        SUPERTYPE_BUSY.with(|b| b.set(true));
+        if s == "BASIC"
+            && !has
+            && ((o.zone == Zone::Battlefield
+                && self.has_type(id, CardType::Land)
+                && self.any_static(|g, src, e| {
+                    matches!(e, EffectDef::LandsAndLibraryLandsBasicEffect) && g.obj(src).controller == o.controller
+                }))
+                || (o.zone == Zone::Library
+                    && o.def.is(CardType::Land)
+                    && self.any_static(|g, src, e| {
+                        matches!(e, EffectDef::LandsAndLibraryLandsBasicEffect) && g.obj(src).controller == o.owner
+                    })))
+        {
+            has = true;
+        }
+        if has && o.zone == Zone::Battlefield {
+            let removed = self.any_static(|g, src, e| match e {
+                EffectDef::RemoveSupertypeAllEffect { filter, supertype } if supertype == s => {
+                    g.filter_matches(filter, g.obj(src).controller, Some(src), id)
+                }
+                EffectDef::RemoveSupertypeSourceIfTokenEffect { supertype } if supertype == s => src == id && o.token,
+                _ => false,
+            });
+            if removed {
+                has = false;
+            }
+        }
+        if o.zone == Zone::Battlefield && !self.supertype_changes.is_empty() {
+            for (tid, tz, st, add) in &self.supertype_changes {
+                if *tid == id && *tz == o.zcc && st == s {
+                    has = *add;
+                }
+            }
+        }
+        SUPERTYPE_BUSY.with(|b| b.set(false));
+        has
     }
 
     pub fn new(seats: usize, seed_state: i64) -> Game {
@@ -2021,7 +2754,9 @@ impl Game {
             step: None,
             active: None,
             priority: None,
-            players: Arc::new((0..seats).map(|_| Player { life: 20, ..Player::default() }).collect()),
+            players: Arc::new(
+                (0..seats).map(|_| Player { life: 20, start_of_turn_life: 20, ..Player::default() }).collect(),
+            ),
             objs: Arc::new(Vec::new()),
             battlefield: Arc::new(Vec::new()),
             phased: Arc::new(Vec::new()),
@@ -2029,24 +2764,44 @@ impl Game {
             exile: Arc::new(Vec::new()),
             stack: Arc::new(Vec::new()),
             boosts: Arc::new(Vec::new()),
+            boosts_eoc: Vec::new(),
+            grants_eoc: Vec::new(),
+            grants_until_next_eot: Vec::new(),
+            eoc_defs: Vec::new(),
             pending: Vec::new(),
             at_end_of_combat: Vec::new(),
+            at_end_of_combat_post: Vec::new(),
             at_next_end_step: Vec::new(),
             at_your_next_end_step: Vec::new(),
+            at_next_cleanup: Vec::new(),
             delayed_triggers: Vec::new(),
             damage_doubled_to: Vec::new(),
             when_dies: Vec::new(),
             when_dies_controlled: Vec::new(),
+            when_dies_owned: Vec::new(),
             when_dies_card: Vec::new(),
             when_dies_perm: Vec::new(),
+            when_dies_counter: Vec::new(),
             haunting: Vec::new(),
             next_spell_grants: Vec::new(),
+            turn_spell_grants: Vec::new(),
+            mana_paid_sources: Vec::new(),
+            tap_on_lose_control: Vec::new(),
+            unattach_on_lose_control: Vec::new(),
+            delayed_leaves_sac: Vec::new(),
+            choose_blockers_eot: None,
+            choose_blockers_eoc: None,
+            melee_delayed: Vec::new(),
+            copy_until_next_turn: Vec::new(),
             epic_spells: Vec::new(),
             game_watch: Vec::new(),
             at_next_upkeep: Vec::new(),
+            at_next_combat: Vec::new(),
+            legend_rule_off_eot: Vec::new(),
             at_next_main: Vec::new(),
             counter_removed_batch: Vec::new(),
             rebound: Vec::new(),
+            paradigm: Vec::new(),
             attacks_opponent: Vec::new(),
             next_creature_spell: Vec::new(),
             next_instant_sorcery: Vec::new(),
@@ -2061,11 +2816,14 @@ impl Game {
             attach_clock: 0,
             eot_effects: Vec::new(),
             while_tapped_boosts: Vec::new(),
+            while_tapped_grants: Vec::new(),
             cast_permit: None,
             card_statics: Vec::new(),
             static_amounts: Vec::new(),
             base_pt_until_eot: Vec::new(),
             base_pt_sets: Vec::new(),
+            base_pt_sets_until_turn: Vec::new(),
+            base_pt_sets_until_upkeep: Vec::new(),
             prevent_to_target: Vec::new(),
             eot_spell_reductions: Vec::new(),
             redirect_from_source: Vec::new(),
@@ -2088,19 +2846,102 @@ impl Game {
             any_time: std::cell::Cell::new(false),
             foraging: std::cell::Cell::new(false),
             cumulative_upkeep: std::cell::Cell::new(false),
+            snowblind_guard: std::cell::Cell::new(false),
             spent_tally: [0; 6],
             spent_treasure: 0,
+            spent_desert: 0,
+            spent_cave: 0,
+            spent_artifact: 0,
+            spent_creature: 0,
             spent_snow: 0,
             spent_snow_colors: [0; 5],
             nested_spent: [0; 6],
             no_prevention_turn: None,
             prevent_all_to: Vec::new(),
             prevent_combat_from: Vec::new(),
+            prevent_all_from: Vec::new(),
             prevent_next_from_chosen: Vec::new(),
             prevent_next_from_chosen_to: Vec::new(),
+            prevent_next_n_from_to: Vec::new(),
+            prevent_all_from_to: Vec::new(),
+            return_at_next_untap: Vec::new(),
+            supertype_changes: Vec::new(),
+            last_searched_into_play: Vec::new(),
             skip_turns: Vec::new(),
             skip_combat: Vec::new(),
             flash_eot: Vec::new(),
+            enter_tapped_until_turn: Vec::new(),
+            cant_attack_you_until_turn: Vec::new(),
+            cant_attack_player_eoc: Vec::new(),
+            cant_become_monarch_eot: Vec::new(),
+            cant_attack_player_by_obj_eoc: Vec::new(),
+            fatespinner_skip_eot: Vec::new(),
+            meandering_return: Vec::new(),
+            gideon_must_attack: Vec::new(),
+            nahiri_cant_attack_pw: Vec::new(),
+            adapt_ignore_counters_eot: Vec::new(),
+            active_must_attack_eot: false,
+            harsh_justice_eot: Vec::new(),
+            aladdins_lamp_eot: Vec::new(),
+            lucea_kane_eot: Vec::new(),
+            gaze_of_pain_eot: Vec::new(),
+            glyph_of_life_eot: Vec::new(),
+            gather_specimens_eot: Vec::new(),
+            false_dawn_add_eot: Vec::new(),
+            false_dawn_spend_eot: Vec::new(),
+            dynaheir_eot: Vec::new(),
+            repeated_reverb_eot: Vec::new(),
+            pending_combat_restrictions: Vec::new(),
+            active_combat_restriction: None,
+            marshland_bloodcaster_eot: Vec::new(),
+            exile_cost_reduction_eot: Vec::new(),
+            coffin_queen_links: Vec::new(),
+            last_proliferated: Vec::new(),
+            domri_riot_eot: Vec::new(),
+            revel_in_silence_eot: Vec::new(),
+            gollum_damaged_opponents: Vec::new(),
+            feral_encounter_combat: Vec::new(),
+            carpet_used_this_turn: Vec::new(),
+            suncleanser_perms: Vec::new(),
+            suncleanser_players: Vec::new(),
+            pygmy_hippo_mana: Vec::new(),
+            palace_jailer_exiles: Vec::new(),
+            acidic_dagger_damage: Vec::new(),
+            acidic_dagger_leave: Vec::new(),
+            hope_of_ghirapur_cant_cast: Vec::new(),
+            garland_control: Vec::new(),
+            call_for_aid_cant_attack: Vec::new(),
+            call_for_aid_cant_sac: Vec::new(),
+            ride_avalanche_flash_eot: Vec::new(),
+            ride_avalanche_counters_eot: Vec::new(),
+            unattach_at_eoc: Vec::new(),
+            sower_pairs: Vec::new(),
+            sea_devils_eot: Vec::new(),
+            elminster_reduction_eot: Vec::new(),
+            vodalian_merfolk_eot: Vec::new(),
+            linked_tokens: Vec::new(),
+            panoptic_discount_eot: Vec::new(),
+            noctis_returns: Vec::new(),
+            arboria_acted_last_turn: Vec::new(),
+            jace_cant_attack_eot: Vec::new(),
+            ring_of_maruf_eot: Vec::new(),
+            channel_eot: Vec::new(),
+            araumi_encore_eot: Vec::new(),
+            last_exiled_cost_mv: 0,
+            zygon_copies: Vec::new(),
+            whipgrass_tax_eot: Vec::new(),
+            soul_sculptor: Vec::new(),
+            aegis_copies: Vec::new(),
+            aquamorph_pt: Vec::new(),
+            optimus_convert_eot: Vec::new(),
+            giant_oyster: Vec::new(),
+            seraph_links: Vec::new(),
+            ultima_blighted: Vec::new(),
+            moraug_untap_combats: Vec::new(),
+            cant_attack_block_while_controlled: Vec::new(),
+            cost_increases_until_turn: Vec::new(),
+            remove_counters_at_eot: Vec::new(),
+            at_next_draw: Vec::new(),
             max_hand_mods: Vec::new(),
             no_lifegain_turn: None,
             attach_entering: None,
@@ -2109,6 +2950,53 @@ impl Game {
             player_abilities_until_next_turn: Vec::new(),
             color_overrides: Vec::new(),
             goaded: Vec::new(),
+            goaded_until_source_leaves: Vec::new(),
+            goaded_forever: Vec::new(),
+            granted_unearth_eot: Vec::new(),
+            nuka_nuke_traps: Vec::new(),
+            granted_embalm_eot: Vec::new(),
+            shroud_ignored_for: Vec::new(),
+            cant_play_or_cast_named_until_turn: Vec::new(),
+            delayed_mana_triggers: Vec::new(),
+            cant_phase_out_until_next_upkeep: Vec::new(),
+            conspired_granted: Vec::new(),
+            reverse_turn_order: false,
+            or_cost_chosen: Vec::new(),
+            extra_upkeeps_after_step: Vec::new(),
+            extra_upkeeps_after_phase: Vec::new(),
+            sacrificed_by_source: Vec::new(),
+            illusion_of_choice: None,
+            harvest_mage_eot: Vec::new(),
+            creating_embalm_token: false,
+            ignored_sources_eot: Vec::new(),
+            last_untapped_cost: None,
+            library_to_gy_this_turn: Vec::new(),
+            exiled_until_leaves_hand: Vec::new(),
+            zevlor_delayed_eot: Vec::new(),
+            dual_nature_tokens: Vec::new(),
+            chiss_goria_cast_used: Vec::new(),
+            bending_this_turn: Vec::new(),
+            guardian_angel_cleanup: false,
+            camouflage_eot: false,
+            choose_attackers_eot: None,
+            chorus_extra_counters: Vec::new(),
+            coram_used_land: Vec::new(),
+            coram_used_spell: Vec::new(),
+            cyclopean_tomb_upkeeps: Vec::new(),
+            apex_free_cast_eot: Vec::new(),
+            grell_grants_eot: Vec::new(),
+            leonin_paid_eot: Vec::new(),
+            krovikan_died: Vec::new(),
+            kaya_exiled_creatures: Vec::new(),
+            martyrdom_redirects: Vec::new(),
+            quicksilver_grants_eot: Vec::new(),
+            savage_summoning_eot: Vec::new(),
+            sen_triplets_eot: Vec::new(),
+            share_spoils_used: Vec::new(),
+            takklemaggot_curse: Vec::new(),
+            tawnos_coffins: Vec::new(),
+            xanathar_eot: Vec::new(),
+            hellkite_last_attacked: Vec::new(),
             names_chosen: Vec::new(),
             resolving: None,
             resolving_item: None,
@@ -2133,25 +3021,33 @@ impl Game {
             owed_meld_orders: Vec::new(),
             owed_replacement_choices: Default::default(),
             trigger_cause: None,
+            current_attacker: None,
             damage_applied: None,
             redirected_life: Vec::new(),
             exile_uncast_turn: None,
+            entering_attach: None,
             enters_as: None,
             extra_turns: Vec::new(),
             graveyard_statics: Vec::new(),
             extra_turn_lose: Vec::new(),
             current_turn_lose: None,
+            extra_turn_mods: Vec::new(),
+            active_extra_turn_mods: Vec::new(),
             extra_turns_after: None,
             control_next_turn: Vec::new(),
             controlled_by: Vec::new(),
             at_first_upkeep: Vec::new(),
+            chancellor_annex: Vec::new(),
             grants: Arc::new(Vec::new()),
             effect_mana: Arc::new(Vec::new()),
+            eot_conditional_mana: Vec::new(),
             lost_until_eot: Vec::new(),
             lost_until_turn_of: Vec::new(),
             lost_while_on_bf: Vec::new(),
             blocks_if_able_eot: Vec::new(),
             animated_until_turn_of: Vec::new(),
+            animated_until_source_leaves: Vec::new(),
+            damaged_players_ever: Vec::new(),
             must_block_from: Vec::new(),
             log: None,
             events: None,
@@ -2165,8 +3061,11 @@ impl Game {
             damaged_players: Vec::new(),
             combat_damage_sources: Vec::new(),
             attacked_this_turn: Vec::new(),
+            attacked_last_turn: Vec::new(),
             p1p1_put_this_turn: Vec::new(),
             discarded_this_turn: Vec::new(),
+            milled_this_turn: Vec::new(),
+            regen_reflexives: Vec::new(),
             all_basics_until_eot: Vec::new(),
             subtypes_until_eot: Vec::new(),
             creature_types_until_eot: Vec::new(),
@@ -2174,17 +3073,21 @@ impl Game {
             skip_next_untap: Vec::new(),
             skip_untap_steps: Vec::new(),
             dont_untap_while: Vec::new(),
+            dont_untap_while_bf: Vec::new(),
             extra_blocks: Vec::new(),
             requirements: Vec::new(),
             extra_phases: Vec::new(),
             resume_step: None,
             combat_phase_done: false,
+            extra_end_step_done: false,
             dont_untap_next: Vec::new(),
             attacks_if_able_next: Vec::new(),
             triggered_this_turn: Vec::new(),
+            triggered_this_game: Vec::new(),
             career_fired: Vec::new(),
             targeted_later: None,
             sac_insert: None,
+            entering_tapped: false,
             entering_together: Vec::new(),
             any_color_made: None,
             combat_keywords: Vec::new(),
@@ -2201,11 +3104,13 @@ impl Game {
             returning: Vec::new(),
             day: None,
             monarch: None,
+            monarch_at_turn_start: None,
             initiative: None,
             no_combat_damage: Vec::new(),
             damaged_batch: Vec::new(),
             player_damage_batch: Vec::new(),
             source_damage_batch: Vec::new(),
+            source_creature_damage_batch: Vec::new(),
             mana_batch: 0,
             noncombat_fired: Vec::new(),
             batch_pending: Vec::new(),
@@ -2290,6 +3195,14 @@ impl Game {
             .copied()
             .filter(|a| self.obj(*a).phased_indirect && self.obj(*a).attached_to.is_some_and(|(t, _)| t == id))
             .collect();
+        let sources = self.trigger_sources();
+        let fired = self.triggers(sources, |g, src, you, t| match t {
+            Trigger::SourcePhaseIn => src == id,
+            Trigger::PhaseInAll { filter } => g.filter_matches(filter, you, Some(src), id),
+            _ => false,
+        });
+        // `PermanentImpl.phaseIn` queues `PHASED_IN` via `addSimultaneousEvent`, so it fires after `UPKEEP_STEP_PRE`.
+        self.batch_pending.extend(fired);
         for a in attached {
             self.phase_in(a);
         }
@@ -2297,6 +3210,11 @@ impl Game {
 
     pub fn obj(&self, id: ObjId) -> &Obj {
         &self.objs[id.0 as usize]
+    }
+
+    /// The object's current name after continuous text-changing effects
+    pub fn name(&self, id: ObjId) -> String {
+        crate::rules::cards::set_name(self, id).unwrap_or_else(|| self.obj(id).name().to_string())
     }
 
     pub fn obj_mut(&mut self, id: ObjId) -> &mut Obj {
@@ -2327,12 +3245,16 @@ impl Game {
             return 0;
         }
         for offset in 1..=n {
-            let s = (after + offset) % n;
+            let s = if self.reverse_turn_order { (after + n - (offset % n)) % n } else { (after + offset) % n };
             if !self.player(s).lost {
                 return s;
             }
         }
-        (after + 1) % n
+        if self.reverse_turn_order {
+            (after + n - 1) % n
+        } else {
+            (after + 1) % n
+        }
     }
 
     /// All living opponents of `seat` in turn order starting after `seat`
@@ -2353,6 +3275,22 @@ impl Game {
         let opps = self.opponents_of(seat);
         if opps.len() <= 1 {
             return opps;
+        }
+        for &src in self.battlefield.iter() {
+            let o = self.obj(src);
+            if o.def.abilities.iter().any(|a| {
+                matches!(a, AbilityDef::SimpleStaticAbility { effects, .. }
+                    if effects.iter().any(|e| matches!(e, EffectDef::PlayerCanOnlyAttackInDirectionRestrictionEffect)))
+            }) {
+                if let Some(mode) = o.marks.iter().find_map(|m| m.strip_prefix("mode:")) {
+                    if mode.eq_ignore_ascii_case("Left") {
+                        return vec![opps[0]];
+                    }
+                    if mode.eq_ignore_ascii_case("Right") {
+                        return vec![*opps.last().unwrap()];
+                    }
+                }
+            }
         }
         match self.attack_option {
             MultiplayerAttackOption::Multiple => opps,
@@ -2389,6 +3327,11 @@ impl Game {
                     ci[c] = true;
                 }
             }
+            for &c in &mc.colorless_hybrid {
+                if c < 5 {
+                    ci[c] = true;
+                }
+            }
         }
         fn collect(def: &CardDef, ci: &mut [bool; 5]) {
             for c in &def.colors {
@@ -2401,6 +3344,11 @@ impl Game {
                     if !matches!(
                         a,
                         AbilityDef::AnyColorManaAbility { .. }
+                            | AbilityDef::GraveyardAnyColorManaAbility { .. }
+                            | AbilityDef::ExhaustManaAbility {
+                                make: crate::card::ManaMake::AnyOneColor { .. } | crate::card::ManaMake::TwoDifferent,
+                                ..
+                            }
                             | AbilityDef::ActivateIfConditionAnyColorManaAbility { .. }
                             | AbilityDef::NykthosShrineToNyxManaAbility { .. }
                             | AbilityDef::CommanderColorIdentityManaAbility { .. }
@@ -2530,6 +3478,12 @@ impl Game {
             harmonize_tap: None,
             tapped: false,
             damage: 0,
+            transform_count: 0,
+            devoured: 0,
+            devoured_subtypes: Vec::new(),
+            emerged_toughness: None,
+            played_as_land: false,
+            convoked: Vec::new(),
             counters: Vec::new(),
             lki_counters: Vec::new(),
             lki_keywords: Vec::new(),
@@ -2546,6 +3500,14 @@ impl Game {
             loyalty_used: 0,
             kicked: false,
             kicked_costs: Vec::new(),
+            kicked_discard_mv: 0,
+            jade_orb_hexproof: false,
+            domri_riot: false,
+            colorless_as_any_color: false,
+            gandalf_suspend: false,
+            mavinda_cast: false,
+            goliath_dream: false,
+            galea_attach: false,
             cast: false,
             cast_lki: false,
             suspected_lki: false,
@@ -2555,11 +3517,13 @@ impl Game {
             p1p1_added: false,
             flashback_turn: None,
             flashback_free: false,
+            harmonize_turn: None,
             solved: false,
             until_end_of_turn_def: None,
             lost_all: 0,
             lost_all_at: 0,
             becomes_base: None,
+            licid_aura: None,
             becomes_auras: Vec::new(),
             becomes_over_eot: false,
             land_type_base: None,
@@ -2567,11 +3531,14 @@ impl Game {
             chosen_type: None,
             banded_cards: Vec::new(),
             chosen_player: None,
+            secret_opponent: None,
             info: Vec::new(),
             chosen_name: None,
+            chosen_color: None,
             prepared_copy: None,
             prepared_for: None,
             exiled_with: None,
+            last_exiled_with: None,
             transformed_in_place: false,
             flipped: false,
             paired_with: None,
@@ -2591,6 +3558,7 @@ impl Game {
             copied_def: None,
             eot_copy: None,
             cast_x: 0,
+            countered_spell_lki: None,
             attached_to: None,
             attached_to_player: None,
             adventurer: None,
@@ -2642,10 +3610,22 @@ impl Game {
             warp_from: None,
             mana_spent: 0,
             treasure_spent: 0,
+            desert_spent: 0,
+            cave_spent: 0,
+            artifact_spent: 0,
+            creature_spent: 0,
+            cast_greatest_power: 0,
+            web_slung_mv: 0,
+            enter_p1p1: 0,
+            linked_player: None,
+            jeweled_mana: None,
+            noted_types: Vec::new(),
+            extra_loyalty_turn: None,
+            sacrificed_toughness: 0,
             snow_spent: 0,
             snow_spent_colors: [0; 5],
             entered_turn: 0,
-            targeted: (0, 0),
+            targeted: (0, 0, 0),
             on_adventure: false,
             attached_at: 0,
             attached_key: 0,
@@ -2673,6 +3653,25 @@ impl Game {
             is_commander: false,
             is_signature_spell: false,
             commander_zone_pending: None,
+            embalmed_token: false,
+            chosen_basic_land_pair: None,
+            play_any_color: false,
+            exile_on_resolve_to: None,
+            serra_paragon_played: false,
+            eighth_doctor_played: false,
+            chiss_goria_affinity: None,
+            prowl_exiled_by: None,
+            jester_last_names: Vec::new(),
+            ob_nixilis_starting_loyalty: None,
+            celestial_reunion_type: None,
+            apex_chosen_type: None,
+            ice_cauldron_mana: None,
+            ice_cauldron_castable: None,
+            krovikan_owner: None,
+            opp_agent_playable: None,
+            shared_fate_for: None,
+            uvilda_hone_owner: None,
+            uvilda_cast_discount: false,
         }));
         id
     }
@@ -2703,6 +3702,11 @@ impl Game {
                 };
                 if who == "enchanted" {
                     source.and_then(|s| self.attached_player(s)) == Some(c)
+                } else if who == "active" {
+                    self.active == Some(c)
+                } else if who == "damaged_player" {
+                    self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.damaged_player)
+                        == Some(c)
                 } else {
                     (c == you) == (who == "you")
                 }
@@ -2710,6 +3714,9 @@ impl Game {
             Pred::Owner { who } => {
                 if who == "enchanted" {
                     source.and_then(|s| self.attached_player(s)) == Some(o.owner)
+                } else if who == "damaged_player" {
+                    self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.damaged_player)
+                        == Some(o.owner)
                 } else {
                     (o.owner == you) == (who == "you")
                 }
@@ -2724,6 +3731,10 @@ impl Game {
             Pred::Colorless => self.colors(id).is_empty(),
             Pred::NoManaSpent => self.obj(id).mana_spent == 0,
             Pred::KickedSpell => self.stack.iter().any(|i| i.card == id && i.ability.is_none() && i.kicked),
+            Pred::Commander => self.obj(id).is_commander,
+            Pred::ChosenCardType => source
+                .and_then(|s| self.obj(s).chosen_type.as_deref())
+                .is_some_and(|ct| o.def.types.iter().any(|t| format!("{t:?}").eq_ignore_ascii_case(ct))),
             Pred::Paired { v } => self.obj(id).paired_with.is_some() == *v,
             Pred::RingBearer => self.obj(id).ring_bearer,
             Pred::TargetsPermanent { filter } => self.stack.iter().any(|i| {
@@ -2786,6 +3797,29 @@ impl Game {
                 };
                 cmp.unwrap_or(crate::card::Cmp::EqualTo).holds(o.def.mana_value() as i32, n)
             }),
+            Pred::ConvokedSource => source.is_some_and(|src| self.obj(src).convoked.contains(&id)),
+            Pred::TargetsPlayer => self
+                .stack
+                .iter()
+                .find(|s| s.card == id && s.ability.is_none() && s.delayed.is_none())
+                .is_some_and(|s| s.targets.iter().flatten().any(|t| matches!(t, Target::Player(_)))),
+            Pred::TargetsOnlyOnePlayer => {
+                self.stack.iter().find(|s| s.card == id && s.ability.is_none() && s.delayed.is_none()).is_some_and(
+                    |s| {
+                        let mut it = s.targets.iter().flatten();
+                        matches!(it.next(), Some(Target::Player(_))) && it.next().is_none()
+                    },
+                )
+            }
+            Pred::AttackingYouOrPlaneswalker => {
+                o.attacking == Some(you)
+                    || o.attacking_pw.is_some_and(|(pw, z)| {
+                        self.obj(pw).zone == Zone::Battlefield
+                            && self.obj(pw).zcc == z
+                            && self.obj(pw).controller == you
+                    })
+            }
+            Pred::AttackingYou => o.attacking == Some(you),
             Pred::AuraAttached => self
                 .battlefield
                 .iter()
@@ -2798,6 +3832,8 @@ impl Game {
                 source.is_some_and(|s| self.obj(s).attacking == Some(self.obj(id).controller))
             }
             Pred::Mv { cmp, n } => cmp.holds(o.def.mana_value() as i32, *n),
+            Pred::MvAtMostDynamic { of } => o.def.mana_value() as i32 <= self.value(of, you, source.unwrap_or(id), 0),
+            Pred::Suspended => o.zone == Zone::Exile && o.suspended,
             Pred::Power { cmp, n } => cmp.holds(self.power_toughness(id).0, *n),
             Pred::TotalPowerToughness { n } => {
                 let (p, t) = self.power_toughness(id);
@@ -2834,6 +3870,10 @@ impl Game {
                 let mv = o.def.mana_value();
                 !self.chosen_before.iter().any(|t| matches!(t, Target::Obj(c) if self.obj(*c).def.mana_value() == mv))
             }
+            Pred::SameManaValueAsFirstTarget => match self.chosen_before.first() {
+                Some(Target::Obj(c)) => self.obj(*c).def.mana_value() == o.def.mana_value(),
+                _ => true,
+            },
             Pred::BlockingOrBlockedBySource { blocking, blocked_by } => source.is_some_and(|src| {
                 (*blocking && o.blocking.contains(&src)) || (*blocked_by && self.obj(src).blocking.contains(&id))
             }),
@@ -2862,11 +3902,67 @@ impl Game {
             Pred::PowerLessThanSource => {
                 source.is_some_and(|src| self.power_toughness(id).0 < self.power_toughness(src).0)
             }
+            Pred::PowerAtMostSource => {
+                source.is_some_and(|src| self.power_toughness(id).0 <= self.power_toughness(src).0)
+            }
+            Pred::ManaValueXPlusOne => {
+                let x = self.checking_item.as_ref().or(self.resolving_item.as_ref()).map_or(0, |i| i.x);
+                (o.def.mana_value() as i32) == x + 1
+            }
+            Pred::TargetsOnlySource => source.is_some_and(|src| {
+                let sz = self.obj(src).zcc;
+                self.stack.iter().rev().find(|st| st.card == id).is_some_and(|st| {
+                    let all: Vec<Target> = st.targets.iter().flatten().copied().collect();
+                    all.len() == 1 && all[0] == Target::Obj(src) && self.obj(src).zcc == sz
+                })
+            }),
+            Pred::HasEmbalmOrEternalize => o.def.abilities.iter().any(|a| {
+                a.activated()
+                    .is_some_and(|(_, effs, _, _, _)| effs.iter().any(|e| matches!(e, EffectDef::EmbalmEffect { .. })))
+            }),
+            Pred::NonlandWithActivatedAbility => {
+                !o.def.is(CardType::Land)
+                    && o.def.abilities.iter().any(|a| a.activated().is_some() || a.mana().is_some())
+            }
+            Pred::NotAttachedPermanent => source.is_none_or(|src| self.attached(src) != Some(id)),
+            Pred::PiratedCopyMatch => source.is_some_and(|src| {
+                id == src || (self.has_type(id, CardType::Creature) && self.obj(id).name() == self.obj(src).name())
+            }),
+            Pred::RadiantPerformerStackObject => self.stack.iter().rev().find(|st| st.card == id).is_some_and(|st| {
+                let mut distinct: Vec<Target> = Vec::new();
+                for &t in st.targets.iter().flatten() {
+                    if !distinct.contains(&t) {
+                        distinct.push(t);
+                    }
+                }
+                distinct.len() == 1
+                    && match distinct[0] {
+                        Target::Player(_) => true,
+                        Target::Obj(o) => self.obj(o).zone == Zone::Battlefield,
+                    }
+            }),
+            Pred::OwnerSeat { seat } => o.owner == *seat,
+            Pred::ControllerSeat { seat } => o.controller == *seat,
+            Pred::ZenosChosenCreature { v } => {
+                let is_chosen = source.is_some_and(|src| self.obj(src).chosen == Some((id, o.zcc)));
+                *v == is_chosen
+            }
+            Pred::HasForetell => o.def.abilities.iter().any(|a| matches!(a, AbilityDef::ForetellAbility { .. })),
+            Pred::ManaValueLessThanSourceLoyalty => {
+                source.is_some_and(|src| (o.def.mana_value() as i32) < self.obj(src).counter("loyalty"))
+            }
+            Pred::ActivatedAbility => {
+                self.stack.iter().rev().find(|st| st.card == id).is_some_and(|st| st.ability.is_some())
+            }
             Pred::InCombat => o.attacking.is_some() || !o.blocking.is_empty(),
             Pred::Token { v } => o.token == *v,
             Pred::FaceDown => o.face_down,
             Pred::Goaded => {
                 self.goaded.iter().any(|(t, z, _)| *t == id && *z == o.zcc)
+                    || self.goaded_forever.iter().any(|(t, z, _)| *t == id && *z == o.zcc)
+                    || self.goaded_until_source_leaves.iter().any(|&(t, tz, src, sz, _)| {
+                        t == id && tz == o.zcc && self.obj(src).zone == Zone::Battlefield && self.obj(src).zcc == sz
+                    })
                     || self.any_static(|g, src, e| {
                         matches!(e, EffectDef::GoadAttachedEffect) && g.attached(src) == Some(id)
                     })
@@ -2887,24 +3983,67 @@ impl Game {
             Pred::Counter { name, n } => o.counter(name) >= (*n).max(1) as i32,
             Pred::Ability { a } => self.has_ability(id, a),
             Pred::AbilityClass { class } => {
-                let named = |a: &AbilityDef| format!("{a:?}").split([' ', '{', '(']).next() == Some(class.as_str());
+                let named = |a: &AbilityDef| {
+                    format!("{a:?}").split([' ', '{', '(']).next() == Some(class.as_str())
+                        || (class == "DoctorsCompanionAbility"
+                            && matches!(a, AbilityDef::PartnerAbility { rule } if rule.starts_with("Doctor's companion")))
+                        || (class == "ModularAbility"
+                            && matches!(a, AbilityDef::TriggeredAbility { on: Trigger::ModularDies, .. }))
+                };
                 // (its own and those resolved effects gave it: a static's would loop back here, Slaughter Singer's
                 // "creatures you control with toxic")
                 let o = self.obj(id);
                 o.def.abilities.iter().any(named)
                     || (o.zone == Zone::Battlefield
-                        && self.grants.iter().any(|g| g.target == id && g.zcc == o.zcc && named(&g.ability)))
+                        && self
+                            .grants
+                            .iter()
+                            .chain(self.grants_eoc.iter())
+                            .chain(self.grants_until_next_eot.iter().map(|(_, _, g)| g))
+                            .any(|g| g.target == id && g.zcc == o.zcc && named(&g.ability)))
                     || (o.zone == Zone::Stack && self.spell_grants(id).iter().any(named))
             }
-            Pred::Name { n } => o.name() == n,
+            Pred::Name { n } => self.name(id) == n.as_str(),
             Pred::PermanentCard => o.def.is_permanent_card(),
             Pred::Monocolored => self.colors(id).len() == 1,
             Pred::CounterAny => o.counters.iter().any(|(_, n)| *n > 0),
             Pred::EnteredThisTurn => o.zone == Zone::Battlefield && o.entered_turn == self.turn,
             // `CardUtil.haveSameNames`: a nameless card shares no name
             Pred::DifferentName => self.searching.as_ref().is_none_or(|(_, chosen)| {
-                o.name().is_empty() || chosen.iter().all(|c| *c == id || self.obj(*c).name() != o.name())
+                let name = self.name(id);
+                name.is_empty() || chosen.iter().all(|c| *c == id || self.name(*c) != name)
             }),
+            Pred::AndOr { a, b } => {
+                let ma = self.pred_holds(a, you, source, id);
+                let mb = self.pred_holds(b, you, source, id);
+                if !ma && !mb {
+                    return false;
+                }
+                match self.searching.as_ref().map(|(_, chosen)| chosen.as_slice()) {
+                    None | Some([]) => true,
+                    Some([prev]) if *prev == id => true,
+                    Some([prev]) => {
+                        let pa = self.pred_holds(a, you, source, *prev);
+                        let pb = self.pred_holds(b, you, source, *prev);
+                        if pa && !pb {
+                            mb
+                        } else if pb && !pa {
+                            ma
+                        } else {
+                            true
+                        }
+                    }
+                    Some(_) => false,
+                }
+            }
+            Pred::PowerCompareAmount { cmp, amount } => {
+                let threshold = source.map_or(0, |s| self.value(amount, you, s, 0));
+                cmp.holds(self.power_toughness(id).0, threshold)
+            }
+            Pred::ManaValueCompareAmount { cmp, amount } => {
+                let threshold = source.map_or(0, |s| self.value(amount, you, s, 0));
+                cmp.holds(o.def.mana_value() as i32, threshold)
+            }
             Pred::ToGraveyardThisTurn { battlefield } => {
                 o.zone == Zone::Graveyard
                     && self
@@ -2947,6 +4086,33 @@ impl Game {
                         _ => true,
                     }
             }),
+            Pred::CombatDamagedPlayerThisTurn { who } => {
+                let ctrl = source.map_or(you, |src| self.obj(src).controller);
+                self.combat_damaged_players.iter().any(|(s, p)| {
+                    *s == id
+                        && match who.as_str() {
+                            "you" => *p == ctrl,
+                            "opponent" => *p != ctrl,
+                            _ => true,
+                        }
+                })
+            }
+            Pred::ManaValueParity { even } => o.def.mana_value().is_multiple_of(2) == *even,
+            Pred::ControlledFromStartOfTurn => !o.sick,
+            Pred::MilledThisTurn => self.milled_this_turn.contains(&(id, o.zcc)),
+            Pred::DefendingPlayerControls => {
+                matches!(
+                    self.step,
+                    Some(
+                        Step::BeginCombat
+                            | Step::DeclareAttackers
+                            | Step::DeclareBlockers
+                            | Step::FirstCombatDamage
+                            | Step::CombatDamage
+                            | Step::EndCombat
+                    )
+                ) && self.active.is_some_and(|a| o.controller != a)
+            }
             Pred::Blocking => !o.blocking.is_empty(),
             Pred::Blocked => o.attacking.is_some() && o.blocked,
             Pred::ManaSpent { cmp, n } => cmp.holds(o.mana_spent as i32, *n),
@@ -2998,10 +4164,193 @@ impl Game {
                     .iter()
                     .any(|s| !crate::card::NON_CREATURE_TYPES.contains(&s.as_str()) && self.has_subtype(id, s))
             }
+            Pred::ExiledWithSource => source.is_some_and(|src| {
+                let zcc = self.obj(src).zcc;
+                self.exiled_for_source.iter().any(|&(s, z, c)| s == src && z == zcc && c == id)
+                    || self.exiled_until_leaves.iter().any(|&(s, z, c)| s == src && z == zcc && c == id)
+            }),
+            Pred::SameManaValueAsEntering => {
+                let entering = self
+                    .checking_item
+                    .as_ref()
+                    .and_then(|t| t.entering)
+                    .or_else(|| self.resolving_item.as_ref().and_then(|t| t.entering))
+                    .or_else(|| self.stack.last().and_then(|t| t.entering))
+                    .or(match self.trigger_cause {
+                        Some(TriggerCause::Entered(e)) => Some(e),
+                        _ => None,
+                    });
+                entering.is_some_and(|e| self.obj(e).def.mana_value() == o.def.mana_value())
+            }
+            Pred::TappedAsCast => {
+                if self.resolving_item.is_some() || source.is_some_and(|s| self.obj(s).zone == Zone::Battlefield) {
+                    true
+                } else {
+                    o.tapped
+                }
+            }
+            Pred::SameNameAsSource => source.is_some_and(|s| {
+                let sn = self.obj(s).name();
+                !sn.is_empty() && sn == o.name()
+            }),
+            Pred::AttackedOrBlockedAlone => {
+                (self.watch.attackers_combat.len() == 1 && self.watch.attackers_combat[0] == id)
+                    || (self.watch.blockers_combat.len() == 1 && self.watch.blockers_combat[0] == id)
+            }
+            Pred::DifferentManaValue => !self
+                .chosen_before
+                .iter()
+                .any(|t| matches!(t, Target::Obj(prev) if self.obj(*prev).def.mana_value() == o.def.mana_value())),
+            Pred::TotalManaValueAtMostX => {
+                let x = self
+                    .checking_item
+                    .as_ref()
+                    .or(self.resolving_item.as_ref())
+                    .map(|i| i.x)
+                    .filter(|&v| v > 0)
+                    .or_else(|| source.map(|s| self.obj(s).cast_x))
+                    .unwrap_or(0);
+                let used: i32 = self
+                    .chosen_before
+                    .iter()
+                    .filter_map(|t| match t {
+                        Target::Obj(prev) => Some(self.obj(*prev).def.mana_value() as i32),
+                        Target::Player(_) => None,
+                    })
+                    .sum();
+                used + o.def.mana_value() as i32 <= x
+            }
+            Pred::ToughnessLessThanDied => {
+                let died = self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.died);
+                died.is_some_and(|(d, _)| {
+                    let died_t = self
+                        .watch
+                        .left_battlefield
+                        .iter()
+                        .rev()
+                        .find(|l| l.id == d)
+                        .map_or_else(|| self.power_toughness(d).1, |l| l.toughness);
+                    self.power_toughness(id).1 < died_t
+                })
+            }
+            Pred::NotDiedCreature => self
+                .checking_item
+                .as_ref()
+                .or(self.resolving_item.as_ref())
+                .and_then(|i| i.died)
+                .is_none_or(|(d, _)| d != id),
+            Pred::OtherSpellTypeThanCast => {
+                let cast = self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.cast_spell);
+                cast.is_some_and(|cs| {
+                    if self.has_type(cs, CardType::Sorcery) {
+                        self.has_type(id, CardType::Instant)
+                    } else {
+                        self.has_type(id, CardType::Sorcery)
+                    }
+                })
+            }
+            Pred::SameNameAsCastSpell => {
+                let cast = self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.cast_spell);
+                cast.is_some_and(|cs| {
+                    let cn = self.obj(cs).name();
+                    !cn.is_empty() && cn == o.name()
+                })
+            }
+            Pred::SharesCardTypeWithEntering => {
+                let ent = self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.entering);
+                ent.is_some_and(|e| {
+                    [
+                        CardType::Artifact,
+                        CardType::Battle,
+                        CardType::Creature,
+                        CardType::Enchantment,
+                        CardType::Instant,
+                        CardType::Kindred,
+                        CardType::Land,
+                        CardType::Planeswalker,
+                        CardType::Sorcery,
+                    ]
+                    .iter()
+                    .any(|&t| self.has_type(e, t) && self.has_type(id, t))
+                })
+            }
             Pred::Card { handler } => (handler.f())(self, you, source, id),
             Pred::Not { x } => !self.pred_holds(x, you, source, id),
             Pred::Or { xs } => xs.iter().any(|x| self.pred_holds(x, you, source, id)),
             Pred::And { xs } => xs.iter().all(|x| self.pred_holds(x, you, source, id)),
+            Pred::ManaPaidLessThanMv => {
+                let c = o.def.printed();
+                let sx = self
+                    .stack
+                    .iter()
+                    .rev()
+                    .find(|i| i.card == id && i.ability.is_none() && i.delayed.is_none())
+                    .map_or(o.cast_x, |i| i.x);
+                let mv = c.mana_value() as i32 + sx * c.x as i32;
+                (o.mana_spent as i32) < mv
+            }
+            Pred::CastByYouThisTurn => {
+                self.watch.spells.iter().any(|s| s.caster == you && s.card == id && s.card_zcc + 1 == o.zcc)
+            }
+            Pred::NotTriggerEntering => {
+                self.checking_item.as_ref().or(self.resolving_item.as_ref()).and_then(|i| i.entering) != Some(id)
+            }
+            Pred::ArtifactManaPaid => o.zone == Zone::Stack && o.artifact_spent > 0,
+            Pred::CreatureManaPaidAtLeast { n } => o.creature_spent >= *n,
+            Pred::EverythingComesToDust => {
+                if self.has_type(id, CardType::Artifact) || self.has_type(id, CardType::Enchantment) {
+                    true
+                } else if !self.has_type(id, CardType::Creature) {
+                    false
+                } else {
+                    let convoked = source.map(|s| &self.obj(s).convoked[..]).unwrap_or(&[]);
+                    !convoked.iter().any(|&c| {
+                        let co = self.obj(c);
+                        let p_all = o.def.all_creature_types;
+                        let c_all = co.def.all_creature_types;
+                        if p_all || c_all {
+                            return self.has_type(c, CardType::Creature) || !co.def.subtypes.is_empty();
+                        }
+                        let c_types = co.creature_types.as_deref().unwrap_or(&co.def.subtypes);
+                        c_types.iter().any(|st| {
+                            !crate::card::NON_CREATURE_TYPES.contains(&st.as_str()) && self.has_subtype(id, st)
+                        })
+                    })
+                }
+            }
+            Pred::DrawnThisTurn => self.watch.drawn_cards.contains(&id),
+            Pred::AttackedYouThisTurn => {
+                self.watch.attacked_player.iter().any(|&(a, az, def)| a == id && az == o.zcc && def == you)
+            }
+            Pred::FirstNonlegendaryCreatureSpellThisTurn => {
+                self.has_type(id, CardType::Creature)
+                    && !self.has_supertype(id, "LEGENDARY")
+                    && !self.watch.nonlegendary_creatures_cast.contains(&you)
+            }
+            Pred::ToughnessGreaterThanPower => {
+                let (p, t) = self.power_toughness(id);
+                t > p
+            }
+            Pred::PutIntoGyFromLibraryThisTurn => {
+                (self.has_type(id, CardType::Creature) || self.has_type(id, CardType::Artifact))
+                    && self.watch.library_to_gy_cards.contains(&(id, o.zcc))
+            }
+            Pred::DiscardedOrMilledThisTurn => {
+                self.watch.library_to_gy_cards.contains(&(id, o.zcc))
+                    || self.watch.discarded_cards.contains(&(id, o.zcc))
+            }
+            Pred::FirstSpellCastThisTurn => {
+                let caster = self
+                    .stack
+                    .iter()
+                    .rev()
+                    .find(|i| i.card == id && i.ability.is_none() && i.delayed.is_none())
+                    .map_or(o.controller, |i| i.controller);
+                self.player(caster).spells_cast == 1
+            }
+            Pred::NotAttachedToSource => source.and_then(|s| self.attached(s)) != Some(id),
+            Pred::MvLeSourceCastX => source.is_some_and(|s| o.def.mana_value() as i32 <= self.obj(s).cast_x),
+            Pred::SourceCastXAtLeast { n } => source.is_some_and(|s| self.obj(s).cast_x >= *n),
         }
     }
 
@@ -3071,6 +4420,24 @@ impl Game {
             if let Some(types) = crate::rules::cards::card_types(self, id) {
                 return types.contains(&t);
             }
+            if self.abilities_lost_at(id).is_none()
+                && o.def.abilities.iter().any(|a| match a {
+                    AbilityDef::SimpleStaticAbility { effects, .. } => effects.iter().any(|e| match e {
+                        EffectDef::AddCardTypeSourceEffect { types, duration: Duration::WhileOnBattlefield } => {
+                            types.contains(&t)
+                        }
+                        EffectDef::ConditionalContinuousEffect { effect, condition } => matches!(
+                            &**effect,
+                            EffectDef::AddCardTypeSourceEffect { types, duration: Duration::WhileOnBattlefield }
+                                if types.contains(&t) && self.condition_holds(Some(condition), o.controller, id)
+                        ),
+                        _ => false,
+                    }),
+                    _ => false,
+                })
+            {
+                return true;
+            }
         } else if crate::rules::cards::has_type_any_zone(self, id, t) {
             return true;
         }
@@ -3134,6 +4501,30 @@ impl Game {
             }
             if self.added_subtypes(id).contains(&s) || crate::rules::cards::has_subtype(self, id, s) {
                 return true;
+            }
+            if s == "Island" && o.counter("flood") > 0 && o.def.is(CardType::Land) {
+                return true;
+            }
+            if s == "Swamp" && o.counter("mire") > 0 && o.def.is(CardType::Land) {
+                return true;
+            }
+            if o.def.is(CardType::Land)
+                && self.battlefield.iter().any(|&src| {
+                    self.obj(src).controller == o.controller
+                        && self.obj(src).def.abilities.iter().any(|a| match a {
+                            AbilityDef::SimpleStaticAbility { effects, .. } => {
+                                effects.iter().any(|e| matches!(e, EffectDef::CelestialDawnToPlainsEffect))
+                            }
+                            _ => false,
+                        })
+                })
+            {
+                if s == "Plains" {
+                    return true;
+                }
+                if matches!(s, "Island" | "Swamp" | "Mountain" | "Forest") {
+                    return false;
+                }
             }
             let attached_set: Option<Vec<String>> = self
                 .battlefield
@@ -3269,7 +4660,13 @@ impl Game {
             // Slow path: `source` is an Aura with `doesnt_remove_itself: true` granting `ab`.
             // Check if any OTHER source (counters, resolved grants, other battlefield statics) grants `ab`.
             let o = self.obj(id);
-            if self.grants.iter().any(|g| g.target == id && g.zcc == o.zcc && g.ability == *ab) {
+            if self
+                .grants
+                .iter()
+                .chain(self.grants_eoc.iter())
+                .chain(self.grants_until_next_eot.iter().map(|(_, _, g)| g))
+                .any(|g| g.target == id && g.zcc == o.zcc && g.ability == *ab)
+            {
                 return true;
             }
             self.battlefield.iter().any(|src| {
@@ -3290,6 +4687,41 @@ impl Game {
                 has_prot(a)
                     && (!*permanent_only || self.obj(source).zone == Zone::Battlefield)
                     && self.filter_matches(filter, self.obj(id).controller, Some(id), source)
+            }
+            AbilityDef::ProtectionKeepAurasAbility { filter, permanent_only } => {
+                !(self_aura && self.has_subtype(source, "Aura"))
+                    && has_prot(a)
+                    && (!*permanent_only || self.obj(source).zone == Zone::Battlefield)
+                    && self.filter_matches(filter, self.obj(id).controller, Some(id), source)
+            }
+            AbilityDef::ProtectionFromChosenPlayerAbility { .. } => {
+                has_prot(a)
+                    && self.obj(id).chosen_player.is_some_and(|chosen| {
+                        let s = self.obj(source);
+                        let who = match s.zone {
+                            Zone::Battlefield => s.controller,
+                            Zone::Stack => self
+                                .stack
+                                .iter()
+                                .rev()
+                                .find(|i| i.card == source && i.ability.is_none())
+                                .map(|i| i.controller)
+                                .or(self.resolving_controller.filter(|(c, _)| *c == source).map(|(_, seat)| seat))
+                                .unwrap_or(s.controller),
+                            _ => s.owner,
+                        };
+                        who == chosen
+                    })
+            }
+            AbilityDef::ProtectionFromControlledColorsAbility { .. } => {
+                has_prot(a) && {
+                    let you = self.obj(id).controller;
+                    let src_colors = self.colors(source);
+                    !src_colors.is_empty()
+                        && self.battlefield.iter().any(|&b| {
+                            self.obj(b).controller == you && self.colors(b).iter().any(|c| src_colors.contains(c))
+                        })
+                }
             }
             _ => false,
         }) || (!src_colors.is_empty()
@@ -3324,6 +4756,25 @@ impl Game {
                     _ => false,
                 })
             }))
+            || (self.obj(id).zone == Zone::Battlefield
+                && self.has_type(id, CardType::Creature)
+                && self.any_static(|g, src, e| {
+                    matches!(e, EffectDef::ProtectionFromChosenCardTypeControllerAndCreaturesEffect)
+                        && g.obj(src).controller == g.obj(id).controller
+                        && g.abilities_lost_at(id).is_none_or(|t| t <= g.obj(src).entered_at)
+                        && g.obj(src).chosen_type.as_deref().is_some_and(|ct| match ct {
+                            "Artifact" => g.has_type(source, CardType::Artifact),
+                            "Battle" => g.has_type(source, CardType::Battle),
+                            "Creature" => g.has_type(source, CardType::Creature),
+                            "Enchantment" => g.has_type(source, CardType::Enchantment),
+                            "Instant" => g.has_type(source, CardType::Instant),
+                            "Kindred" => g.has_type(source, CardType::Kindred),
+                            "Land" => g.has_type(source, CardType::Land),
+                            "Planeswalker" => g.has_type(source, CardType::Planeswalker),
+                            "Sorcery" => g.has_type(source, CardType::Sorcery),
+                            _ => false,
+                        })
+                }))
     }
 
     /// The abilities a permanent has that it doesn't print, in the order they apply: its counters' keywords, resolved
@@ -3358,8 +4809,24 @@ impl Game {
         if o.zone != Zone::Battlefield {
             return out;
         }
-        for g in self.grants.iter().filter(|g| g.target == id && g.zcc == o.zcc) {
+        for g in self
+            .grants
+            .iter()
+            .chain(self.grants_eoc.iter())
+            .chain(self.grants_until_next_eot.iter().map(|(_, _, g)| g))
+            .filter(|g| g.target == id && g.zcc == o.zcc)
+        {
             add(&g.ability, &mut out);
+        }
+        for (src, src_zcc, tgt, tgt_zcc, ab) in &self.while_tapped_grants {
+            if *tgt == id
+                && *tgt_zcc == o.zcc
+                && self.obj(*src).zone == Zone::Battlefield
+                && self.obj(*src).zcc == *src_zcc
+                && self.obj(*src).tapped
+            {
+                add(ab, &mut out);
+            }
         }
         let lost_at = self.abilities_lost_at(id);
         let mut static_sources: Vec<ObjId> =
@@ -3378,6 +4845,31 @@ impl Game {
                     continue;
                 }
                 for e in effects {
+                    if matches!(e, EffectDef::HankyuGrantAbilitiesEffect) && self.attached(*src) == Some(id) {
+                        if let Ok(a1) = serde_json::from_str::<AbilityDef>(
+                            r#"{"class":"SimpleActivatedAbility","cost":[{"class":"TapSourceCost"}],"effects":[{"class":"HankyuAddAimCounterEffect"}],"rule":"{T}: Put an aim counter on Hankyu."}"#,
+                        ) {
+                            add(&a1, &mut out);
+                        }
+                        if let Ok(a2) = serde_json::from_str::<AbilityDef>(
+                            r#"{"class":"SimpleActivatedAbility","cost":[{"class":"TapSourceCost"}],"targets":[{"class":"TargetAnyTarget"}],"effects":[{"class":"HankyuShootAimCountersEffect"}],"rule":"{T}, Remove all aim counters from Hankyu: This creature deals damage to any target equal to the number of aim counters removed this way."}"#,
+                        ) {
+                            add(&a2, &mut out);
+                        }
+                    }
+                    if matches!(e, EffectDef::FishingPoleGrantEffect) && self.attached(*src) == Some(id) {
+                        if let Ok(af) = serde_json::from_str::<AbilityDef>(
+                            r#"{"class":"SimpleActivatedAbility","cost":[{"class":"ManaCost","cost":"{1}"},{"class":"TapSourceCost"},{"class":"TapFishingPoleAttachmentCost"}],"effects":[{"class":"FishingPoleAddBaitEffect"}],"rule":"{1}, {T}, Tap Fishing Pole: Put a bait counter on Fishing Pole."}"#,
+                        ) {
+                            add(&af, &mut out);
+                        }
+                    }
+                    if matches!(e, EffectDef::CelestialDawnToPlainsEffect)
+                        && ctrl == o.controller
+                        && o.def.is(CardType::Land)
+                    {
+                        add(&AbilityDef::WhiteManaAbility { effects: Vec::new(), cost: Vec::new() }, &mut out);
+                    }
                     if let Some(given) = given_ability(e) {
                         if self.static_gives(e, *src, ctrl, id, given) {
                             add(given, &mut out);
@@ -3388,6 +4880,65 @@ impl Game {
         }
         for given in crate::rules::cards::abilities(self, id, lost_at) {
             add(&given, &mut out);
+        }
+        if o.zone == Zone::Battlefield && !self.grell_grants_eot.is_empty() && self.has_subtype(id, "Horror") {
+            for &(seat, art, az) in &self.grell_grants_eot {
+                if seat == o.controller && self.obj(art).zone == Zone::Battlefield && self.obj(art).zcc == az {
+                    for ab in &self.obj(art).def.abilities {
+                        if ab.activated().is_some() || ab.mana().is_some() {
+                            add(ab, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+        if o.zone == Zone::Battlefield && !self.quicksilver_grants_eot.is_empty() {
+            for &(qe, qz, tgt, tz) in &self.quicksilver_grants_eot {
+                if qe == id && qz == o.zcc && self.obj(tgt).zone == Zone::Battlefield && self.obj(tgt).zcc == tz {
+                    for ab in &self.obj(tgt).def.abilities {
+                        if ab.activated().is_some() || ab.mana().is_some() {
+                            add(ab, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+        if o.zone == Zone::Battlefield
+            && o.def.abilities.iter().any(|a| match a {
+                AbilityDef::SimpleStaticAbility { effects, .. } => {
+                    effects.iter().any(|e| matches!(e, EffectDef::SkillBorrowerEffect))
+                }
+                _ => false,
+            })
+        {
+            if let Some(&top) = self.player(o.controller).library.first() {
+                let td = &self.obj(top).def;
+                if td.is(CardType::Artifact) || td.is(CardType::Creature) {
+                    for ab in &td.abilities {
+                        if ab.activated().is_some() || ab.mana().is_some() {
+                            add(ab, &mut out);
+                        }
+                    }
+                }
+            }
+        }
+        if o.zone == Zone::Battlefield
+            && o.def.abilities.iter().any(|a| match a {
+                AbilityDef::SimpleStaticAbility { effects, .. } => {
+                    effects.iter().any(|e| matches!(e, EffectDef::LocusOfEnlightenmentEffect))
+                }
+                _ => false,
+            })
+        {
+            for &c in self.exile.iter() {
+                if self.obj(c).exiled_with == Some((id, o.zcc)) {
+                    for ab in &self.obj(c).def.abilities {
+                        if ab.activated().is_some() || ab.mana().is_some() {
+                            add(ab, &mut out);
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -3465,6 +5016,23 @@ impl Game {
                             push_grant(ability, &mut out);
                         }
                     }
+                    if let EffectDef::AnheloGrantCasualtyEffect = e {
+                        if !self.watch.instant_or_sorcery_cast_by.contains(&seat)
+                            && (o.def.is(CardType::Instant) || o.def.is(CardType::Sorcery))
+                        {
+                            push_grant(&AbilityDef::CasualtyAbility { n: 2, rule: "Casualty 2".into() }, &mut out);
+                        }
+                    }
+                    if let EffectDef::GainAbilityFirstSpellEffect { ability, from_exile } = e {
+                        let first = if *from_exile {
+                            self.player(seat).first_spell_from_exile
+                        } else {
+                            self.player(seat).first_spell_cast
+                        };
+                        if o.zone == Zone::Stack && o.controller == seat && first == Some((id, o.zcc)) {
+                            push_grant(ability, &mut out);
+                        }
+                    }
                 }
             }
         }
@@ -3478,8 +5046,272 @@ impl Game {
                 push_grant(ability, &mut out);
             }
         }
+        for (seat, src, ability, filter) in &self.turn_spell_grants {
+            if o.zone == Zone::Stack && o.controller == *seat && self.filter_matches(filter, *seat, Some(*src), id) {
+                push_grant(ability, &mut out);
+            }
+        }
         SPELL_GRANTS_BUSY.with(|b| b.set(false));
         out
+    }
+
+    /// True while a static on the battlefield causes cards in graveyards to lose all abilities (`Yixlid Jailer`)
+    pub fn graveyard_loses_abilities(&self) -> bool {
+        self.battlefield.iter().any(|src| {
+            self.obj(*src).def.abilities.iter().any(|a| {
+                matches!(
+                    a,
+                    AbilityDef::SimpleStaticAbility { effects, .. }
+                        if effects.iter().any(|e| matches!(e, EffectDef::GraveyardCardsLoseAllAbilitiesEffect))
+                )
+            })
+        })
+    }
+
+    /// Off-battlefield activated abilities granted to a card in hand or graveyard by battlefield statics
+    /// (unearth from `Dregscape Sliver`/`Mishra`/`Sedris`/`Solemn Doomguide`, cycling/typecycling from
+    /// `Tectonic Reformation`/`Homing Sliver`/`Jo Grant`/`Rhet-Tomb Mystic`).
+    pub fn zone_granted_abilities(&self, id: ObjId) -> Vec<AbilityDef> {
+        let o = self.obj(id);
+        let mut out = Vec::new();
+        match o.zone {
+            Zone::Graveyard => {
+                if self.graveyard_loses_abilities() {
+                    return out;
+                }
+                for (gid, gzcc, cost) in &self.granted_unearth_eot {
+                    if *gid == id && *gzcc == o.zcc {
+                        out.push(AbilityDef::GraveyardActivatedAbility {
+                            effects: vec![EffectDef::UnearthEffect],
+                            cost: vec![crate::card::CostDef::ManaCost { cost: cost.clone() }],
+                            targets: Vec::new(),
+                            rule: format!(
+                                "Unearth {cost} <i>({cost}: Return this card from your graveyard to the \
+                                 battlefield. It gains haste. Exile it at the beginning of the next end \
+                                 step or if it would leave the battlefield. Unearth only as a sorcery.)</i>"
+                            ),
+                            sorcery: true,
+                            condition: None,
+                            zones: Vec::new(),
+                        });
+                    }
+                }
+                if self.granted_embalm_eot.contains(&(id, o.zcc)) && !o.def.cost.unpayable {
+                    let cost_str = crate::rules::unpaid_text(&o.def.cost);
+                    let subtypes: String = o.def.subtypes.iter().map(|s| format!("{s} ")).collect();
+                    out.push(AbilityDef::GraveyardActivatedAbility {
+                        effects: vec![EffectDef::EmbalmEffect { eternalize: false }],
+                        cost: vec![
+                            crate::card::CostDef::ManaCost { cost: cost_str.clone() },
+                            crate::card::CostDef::ExileSourceFromGraveCost,
+                        ],
+                        targets: Vec::new(),
+                        rule: format!(
+                            "Embalm {cost_str} <i>({cost_str}, Exile this card from your graveyard: Create a token \
+                             that's a copy of it, except it's a white Zombie {subtypes}with no mana cost. Embalm only \
+                             as a sorcery.)</i>"
+                        ),
+                        sorcery: true,
+                        condition: None,
+                        zones: Vec::new(),
+                    });
+                }
+                if o.def.is(CardType::Creature)
+                    && !o.def.cost.unpayable
+                    && self.araumi_encore_eot.contains(&(id, o.zcc))
+                {
+                    let cost_str = crate::rules::unpaid_text(&o.def.cost);
+                    out.push(AbilityDef::GraveyardActivatedAbility {
+                        effects: vec![EffectDef::EncoreEffect],
+                        cost: vec![
+                            crate::card::CostDef::ManaCost { cost: cost_str.clone() },
+                            crate::card::CostDef::ExileSourceFromGraveCost,
+                        ],
+                        targets: Vec::new(),
+                        rule: format!(
+                            "Encore {cost_str} <i>({cost_str}, Exile this card from your graveyard: For each opponent, \
+                             create a token copy that attacks that opponent this turn if able. They gain haste. \
+                             Sacrifice them at the beginning of the next end step. Activate only as a sorcery)</i>"
+                        ),
+                        sorcery: true,
+                        condition: None,
+                        zones: Vec::new(),
+                    });
+                }
+                for src in self.battlefield.iter() {
+                    let s = self.obj(*src);
+                    if s.controller != o.owner {
+                        continue;
+                    }
+                    for a in &s.def.abilities {
+                        let AbilityDef::SimpleStaticAbility { effects, .. } = a else { continue };
+                        for e in effects {
+                            if let EffectDef::GrantEncoreInGraveyardEffect { filter, generic_mv } = e {
+                                if self.filter_matches(filter, s.controller, Some(*src), id)
+                                    && (*generic_mv || !o.def.cost.unpayable)
+                                {
+                                    let cost_str = if *generic_mv {
+                                        format!("{{{}}}", o.def.mana_value())
+                                    } else {
+                                        crate::rules::unpaid_text(&o.def.cost)
+                                    };
+                                    out.push(AbilityDef::GraveyardActivatedAbility {
+                                        effects: vec![EffectDef::EncoreEffect],
+                                        cost: vec![
+                                            crate::card::CostDef::ManaCost { cost: cost_str.clone() },
+                                            crate::card::CostDef::ExileSourceFromGraveCost,
+                                        ],
+                                        targets: Vec::new(),
+                                        rule: format!(
+                            "Encore {cost_str} <i>({cost_str}, Exile this card from your graveyard: For each opponent, \
+                             create a token copy that attacks that opponent this turn if able. They gain haste. \
+                             Sacrifice them at the beginning of the next end step. Activate only as a sorcery)</i>"
+                        ),
+                                        sorcery: true,
+                                        condition: None,
+                                        zones: Vec::new(),
+                                    });
+                                }
+                            }
+                            if let EffectDef::GrantUnearthInGraveyardEffect { filter, cost } = e {
+                                if self.filter_matches(filter, s.controller, Some(*src), id) {
+                                    out.push(AbilityDef::GraveyardActivatedAbility {
+                                        effects: vec![EffectDef::UnearthEffect],
+                                        cost: vec![crate::card::CostDef::ManaCost { cost: cost.clone() }],
+                                        targets: Vec::new(),
+                                        rule: format!(
+                                            "Unearth {cost} <i>({cost}: Return this card from your graveyard to the \
+                                             battlefield. It gains haste. Exile it at the beginning of the next end \
+                                             step or if it would leave the battlefield. Unearth only as a sorcery.)</i>"
+                                        ),
+                                        sorcery: true,
+                                        condition: None,
+                                        zones: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Zone::Hand => {
+                for src in self.battlefield.iter() {
+                    let s = self.obj(*src);
+                    for a in &s.def.abilities {
+                        let AbilityDef::SimpleStaticAbility { effects, .. } = a else { continue };
+                        for e in effects {
+                            if let EffectDef::GrantNinjutsuHandEffect { cost } = e {
+                                if s.controller == o.owner && o.def.is(CardType::Creature) {
+                                    out.push(AbilityDef::NinjutsuAbility {
+                                        effects: vec![EffectDef::NinjutsuEffect],
+                                        cost: vec![
+                                            crate::card::CostDef::ManaCost { cost: cost.clone() },
+                                            crate::card::CostDef::ReturnAttackerToHandTargetCost,
+                                        ],
+                                        rule: format!(
+                                            "Ninjutsu {cost} <i>({cost} Return an unblocked attacker you control to hand: Put this card onto the battlefield from your hand tapped and attacking.)</i>"
+                                        ),
+                                    });
+                                }
+                            }
+                            if let EffectDef::GrantCyclingInHandEffect {
+                                filter,
+                                cost,
+                                search_filter,
+                                all_players,
+                                label,
+                            } = e
+                            {
+                                if (*all_players || s.controller == o.owner)
+                                    && self.filter_matches(filter, o.owner, Some(*src), id)
+                                {
+                                    let eff = match search_filter {
+                                        Some(sf) => EffectDef::SearchLibraryEffect {
+                                            filter: sf.clone(),
+                                            min: 1,
+                                            max: 1,
+                                            to: crate::card::PutCards::Hand,
+                                            optional: false,
+                                            target_controller: false,
+                                        },
+                                        None => EffectDef::DrawCardSourceControllerEffect {
+                                            amount: crate::card::Amount::Fixed(1),
+                                        },
+                                    };
+                                    let kind = if label.is_empty() { "Cycling" } else { label.as_str() };
+                                    let rule = if search_filter.is_some() {
+                                        let kind_noun = kind.strip_suffix("cycling").unwrap_or("card");
+                                        format!(
+                                            "{kind} {cost} <i>({cost}, Discard this card: Search your library for a \
+                                             {kind_noun} card, reveal it, put it into your hand, then shuffle.)</i>"
+                                        )
+                                    } else {
+                                        format!("{kind} {cost} <i>({cost}, Discard this card: Draw a card.)</i>")
+                                    };
+                                    out.push(AbilityDef::CyclingAbility {
+                                        effects: vec![eff],
+                                        cost: vec![
+                                            crate::card::CostDef::ManaCost { cost: cost.clone() },
+                                            crate::card::CostDef::DiscardSourceCost,
+                                        ],
+                                        targets: Vec::new(),
+                                        rule,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Zone::Battlefield if self.has_type(id, CardType::Creature) => {
+                let lost_at = self.abilities_lost_at(id);
+                for item in self.stack.iter() {
+                    if item.ability.is_some() || item.delayed.is_some() {
+                        continue;
+                    }
+                    let s = self.obj(item.card);
+                    let has_torrent = s.def.abilities.iter().any(|a| match a {
+                        AbilityDef::SimpleStaticAbility { effects, .. } => {
+                            effects.iter().any(|e| matches!(e, EffectDef::TorrentOfLavaStaticEffect))
+                        }
+                        _ => false,
+                    });
+                    if !has_torrent || lost_at.is_some_and(|at| self.static_at(item.card) < at) {
+                        continue;
+                    }
+                    out.push(AbilityDef::SimpleActivatedAbility {
+                        effects: vec![EffectDef::PreventNextDamageFromSourceToSourceEffect {
+                            from_id: item.card.0,
+                            from_zcc: s.zcc,
+                            amount: 1,
+                        }],
+                        cost: vec![crate::card::CostDef::TapSourceCost],
+                        targets: Vec::new(),
+                        rule: format!(
+                            "{{T}}: Prevent the next 1 damage that would be dealt to {{this}} by {} this turn.",
+                            s.def.name
+                        ),
+                        min_x: 0,
+                        cant_be_copied: false,
+                        modes: Vec::new(),
+                        mode_count: None,
+                        may_activate: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// Look up an ability of `id` by index, including any off-battlefield `zone_granted_abilities`
+    pub fn ability_at(&self, id: ObjId, index: usize) -> Option<AbilityDef> {
+        let o = self.obj(id);
+        if let Some(a) = o.def.abilities.get(index) {
+            return Some(a.clone());
+        }
+        let extra = self.zone_granted_abilities(id);
+        extra.get(index.saturating_sub(o.def.abilities.len())).cloned()
     }
 
     /// A card's own abilities and what `spell_grants` gives it (`Card.getAbilities(game)`)
@@ -3487,8 +5319,29 @@ impl Game {
         self.obj(id).has(ability) || self.spell_grants(id).contains(ability)
     }
 
+    /// `BloodSunEffect`: all lands lose all abilities except mana abilities
+    pub fn land_loses_non_mana_abilities(&self, id: ObjId) -> bool {
+        let o = self.obj(id);
+        o.zone == Zone::Battlefield
+            && self.has_type(id, CardType::Land)
+            && self.battlefield.iter().any(|&src| {
+                let s = self.obj(src);
+                !s.phased_out
+                    && self.abilities_lost_at(src).is_none()
+                    && s.def.abilities.iter().any(|a| match a {
+                        AbilityDef::SimpleStaticAbility { effects, graveyard: false, .. } => {
+                            effects.iter().any(|e| matches!(e, EffectDef::LandsLoseNonManaAbilitiesEffect))
+                        }
+                        _ => false,
+                    })
+            })
+    }
+
     pub fn has_ability(&self, id: ObjId, ability: &AbilityDef) -> bool {
         let o = self.obj(id);
+        if o.zone == Zone::Battlefield && ability.mana().is_none() && self.land_loses_non_mana_abilities(id) {
+            return false;
+        }
         if !self.lost_until_eot.is_empty()
             && self.lost_until_eot.iter().any(|(x, z, a, t)| *x == id && *z == o.zcc && a == ability && *t == self.turn)
         {
@@ -3516,12 +5369,16 @@ impl Game {
                         match b {
                     // (not what the same static gives it after: Stasis Field's "has defender, and loses all
                     // other abilities", `removeAllAbilities` then `addAbility`)
-                    AbilityDef::SimpleStaticAbility { effects, .. } => effects
-                        .iter()
-                        .any(|e| matches!(e, EffectDef::LoseAllAbilitiesAttachedEffect))
-                        && !effects.iter().any(
-                            |e| matches!(e, EffectDef::GainAbilityAttachedEffect { ability: g, .. } if **g == *ability),
-                        ),
+                    AbilityDef::SimpleStaticAbility { effects, .. } => effects.iter().any(|e| match e {
+                        EffectDef::LoseAllAbilitiesAttachedEffect => true,
+                        EffectDef::ConditionalContinuousEffect { effect, condition } => {
+                            matches!(**effect, EffectDef::LoseAllAbilitiesAttachedEffect)
+                                && self.condition_holds(Some(condition), a.controller, *s)
+                        }
+                        _ => false,
+                    }) && !effects.iter().any(
+                        |e| matches!(e, EffectDef::GainAbilityAttachedEffect { ability: g, .. } if **g == *ability),
+                    ),
                     _ => false,
                 }
                     })
@@ -3540,6 +5397,17 @@ impl Game {
                     **lost == *ability
                         && g.has_type(id, CardType::Creature)
                         && g.filter_matches(filter, g.obj(src).controller, Some(src), id)
+                }
+                EffectDef::LoseAbilityAllStaticEffect { ability: lost, filter } => {
+                    **lost == *ability && g.filter_matches(filter, g.obj(src).controller, Some(src), id)
+                }
+                _ => false,
+            })
+            || self.eot_effects.iter().any(|(e, you, src)| match e {
+                EffectDef::CreaturesCantGetOrHaveAbilityThisTurnEffect { ability: lost, filter } => {
+                    **lost == *ability
+                        && self.has_type(id, CardType::Creature)
+                        && self.filter_matches(filter, *you, Some(*src), id)
                 }
                 _ => false,
             })
@@ -3587,7 +5455,23 @@ impl Game {
         if o.zone != Zone::Battlefield {
             return self.spell_grants(id).contains(ability);
         }
-        if self.grants.iter().any(|g| g.target == id && g.zcc == o.zcc && g.ability == *ability) {
+        if self
+            .grants
+            .iter()
+            .chain(self.grants_eoc.iter())
+            .chain(self.grants_until_next_eot.iter().map(|(_, _, g)| g))
+            .any(|g| g.target == id && g.zcc == o.zcc && g.ability == *ability)
+        {
+            return true;
+        }
+        if self.while_tapped_grants.iter().any(|(src, src_zcc, tgt, tgt_zcc, ab)| {
+            *tgt == id
+                && *tgt_zcc == o.zcc
+                && ab == ability
+                && self.obj(*src).zone == Zone::Battlefield
+                && self.obj(*src).zcc == *src_zcc
+                && self.obj(*src).tapped
+        }) {
             return true;
         }
         let lost_at = self.abilities_lost_at(id);
@@ -3630,7 +5514,41 @@ impl Game {
         let own = (o.lost_all_at > 0 && o.zone == Zone::Battlefield).then_some(o.lost_all_at);
         let static_lost =
             (o.zone == Zone::Battlefield).then(|| crate::rules::cards::abilities_lost_at(self, id)).flatten();
-        let own = own.max(static_lost);
+        let all_lost = if o.zone == Zone::Battlefield {
+            thread_local!(static IN_ALL_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            if IN_ALL_LOST.with(|x| x.replace(true)) {
+                None
+            } else {
+                let mut ts: Option<u64> = None;
+                for src in self.battlefield.iter() {
+                    let s = self.obj(*src);
+                    let applies = s.def.abilities.iter().any(|a| match a {
+                        AbilityDef::SimpleStaticAbility { effects, .. } => effects.iter().any(|e| match e {
+                            EffectDef::LoseAllAbilitiesAllStaticEffect { filter } => {
+                                self.filter_matches(filter, s.controller, Some(*src), id)
+                            }
+                            EffectDef::ConditionalContinuousEffect { effect, condition } => matches!(
+                                &**effect,
+                                EffectDef::LoseAllAbilitiesAllStaticEffect { filter }
+                                    if self.condition_holds(Some(condition), s.controller, *src)
+                                        && self.filter_matches(filter, s.controller, Some(*src), id)
+                            ),
+                            _ => false,
+                        }),
+                        _ => false,
+                    });
+                    if applies {
+                        let at = self.static_at(*src);
+                        ts = Some(ts.map_or(at, |t| t.max(at)));
+                    }
+                }
+                IN_ALL_LOST.with(|x| x.set(false));
+                ts
+            }
+        } else {
+            None
+        };
+        let own = own.max(static_lost).max(all_lost);
         if o.becomes_auras.is_empty() {
             return own;
         }
@@ -3674,6 +5592,9 @@ impl Game {
         let mut fired = Vec::new();
         for src in sources {
             let o = self.obj(src);
+            if o.zone == Zone::Graveyard && self.graveyard_loses_abilities() {
+                continue;
+            }
             // one that left in the same action: the abilities it had
             let lki = o.lki_def.as_ref().filter(|_| o.zone != Zone::Battlefield && self.lookback.contains(&src));
             // if a battlefield permanent lost all abilities (e.g. Humility), skip its base/printed abilities while
@@ -3683,8 +5604,9 @@ impl Game {
             } else {
                 None
             };
+            let land_lost_non_mana = o.zone == Zone::Battlefield && self.land_loses_non_mana_abilities(src);
             for (i, a) in lki.unwrap_or(&o.def).abilities.iter().enumerate() {
-                if lost_base.is_some_and(|n| i < n) {
+                if lost_base.is_some_and(|n| i < n) || (land_lost_non_mana && a.mana().is_none()) {
                     continue;
                 }
                 if let Some(t) = a.trigger() {
@@ -3696,20 +5618,9 @@ impl Game {
                         && self.condition_holds(a.intervening_if(), o.controller, src)
                         && self.condition_holds(a.trigger_condition(), o.controller, src)
                     {
-                        // a copy until end of turn (Shifting Woodland) keeps what it copied once it has left; a Room's
-                        // keeps the face it came from (the face is rebuilt as doors unlock)
-                        let room = o.printed_def.as_ref().is_some_and(|f| !f.room.is_empty());
-                        // (and one an effect gave it: the ability stays when the effect ends, Infernal Scarring's
-                        // "When this creature dies, draw a card." with the Aura gone, Antagonist Incorporator's with
-                        // it gone)
-                        // (a transformed one's face: Wayward Disciple dying, its card Pious Evangel again)
-                        let def = (o.until_end_of_turn_def.is_some()
-                            || o.printed_def.is_some()
-                            || room
-                            || o.land_type_base.is_some()
-                            || (o.front.is_some() && o.zone == Zone::Battlefield))
-                            .then(|| o.def.clone())
-                            .or_else(|| lki.cloned());
+                        // snapshot the source's face so later copy/transform effects on the source do not alter or
+                        // blank an already-triggered ability on the stack (CR 113.7a, Volrath, Wayward Disciple)
+                        let def = Some(Arc::clone(lki.unwrap_or(&o.def)));
                         // a card's delayed trigger: its source's, pointing where the ability that made it did
                         if let Some(dt) = self.delayed_triggers.iter().find(|t| t.holder == src) {
                             fired.push(StackItem {
@@ -3728,6 +5639,7 @@ impl Game {
                             ability: Some((i, o.zcc)),
                             def,
                             attached_source,
+                            source_transform_count: (o.zone == Zone::Battlefield).then_some(o.transform_count),
                             kicked: o.kicked,
                             kicked_costs: o.kicked_costs.clone(),
                             ..StackItem::spell(src, o.controller)
@@ -3965,10 +5877,27 @@ impl Game {
         self.attach_clock
     }
 
+    pub fn unattach(&mut self, id: ObjId) {
+        let Some((to, zcc)) = self.obj_mut(id).attached_to.take() else {
+            return;
+        };
+        if self.obj(id).zone == Zone::Battlefield {
+            let fired = self.triggers([id], |_, _, _, t| matches!(t, Trigger::Unattached));
+            for mut t in fired {
+                t.targets = vec![vec![Target::Obj(to)]];
+                t.target_zcc = vec![vec![zcc]];
+                self.pending.push(t);
+            }
+        }
+    }
+
     pub fn attach_to(&mut self, id: ObjId, to: ObjId, zcc: u32) {
         // CardImpl.addAttachment: re-attaching to the same permanent is a no-op (keeps `attached_at`).
         if self.obj(id).attached_to == Some((to, zcc)) || id == to {
             return;
+        }
+        if self.obj(id).attached_to.is_some() {
+            self.unattach(id);
         }
         let at = self.timestamp();
         let key = (1 << 40) + self.objs.len() as u64;
@@ -3988,8 +5917,15 @@ impl Game {
         }
         let att_controller = self.obj(id).controller;
         let sources = self.trigger_sources();
-        let fired = self.triggers(sources, |_, _, you, t| match t {
-            Trigger::Attached { who } => who.is_empty() || Game::whose(who, you, att_controller),
+        let fired = self.triggers(sources, |g, src, you, t| match t {
+            Trigger::Attached { who, source_only } => {
+                if *source_only {
+                    src == id && g.has_type(to, CardType::Creature)
+                } else {
+                    who.is_empty() || Game::whose(who, you, att_controller)
+                }
+            }
+            Trigger::AuraAttached => src == to && g.has_subtype(id, "Aura"),
             _ => false,
         });
         for mut t in fired {
@@ -4188,7 +6124,64 @@ impl Game {
         }) && o.may_play_while.is_none_or(|(src, zcc)| {
             let s = self.obj(src);
             s.zone == Zone::Battlefield && s.zcc == zcc && s.controller == seat
+        }) && o.chiss_goria_affinity.is_none_or(|(cg_src, _, cg_turn)| {
+            cg_turn != self.turn
+                || (!self.chiss_goria_cast_used.contains(&(cg_src, cg_turn)) && o.def.is(CardType::Artifact))
         }) && o.may_play_if.is_none_or(|f| f(self, seat))
+            || (o.zone == Zone::Exile && o.ice_cauldron_castable == Some(seat))
+            || (o.zone == Zone::Exile && o.opp_agent_playable == Some(seat))
+            || (o.zone == Zone::Exile && o.shared_fate_for == Some(seat))
+            || (o.zone == Zone::Hand && self.sen_triplets_eot.contains(&(seat, o.owner)))
+            || (o.zone == Zone::Library
+                && self.xanathar_eot.contains(&(seat, o.owner))
+                && self.player(o.owner).library.first() == Some(&id))
+            || (o.zone == Zone::Exile
+                && self.active == Some(seat)
+                && o.exiled_with.is_some_and(|(src, sz)| {
+                    self.obj(src).zone == Zone::Battlefield
+                        && self.obj(src).zcc == sz
+                        && !self.share_spoils_used.contains(&(src, sz, seat))
+                        && self.obj(src).def.abilities.iter().any(|a| match a {
+                            AbilityDef::SimpleStaticAbility { effects, .. } => {
+                                effects.iter().any(|e| matches!(e, EffectDef::ShareTheSpoilsPlayEffect))
+                            }
+                            _ => false,
+                        })
+                }))
+            || (o.zone == Zone::Exile
+                && self.active == Some(seat)
+                && o.exiled_with.is_some_and(|(src, sz)| {
+                    self.obj(src).zone == Zone::Battlefield
+                        && self.obj(src).zcc == sz
+                        && self.obj(src).controller == seat
+                        && self.obj(src).def.abilities.iter().any(|a| match a {
+                            AbilityDef::SimpleStaticAbility { effects, .. } => {
+                                effects.iter().any(|e| matches!(e, EffectDef::TemporalAnchorPlayExiledEffect))
+                            }
+                            _ => false,
+                        })
+                }))
+            || (o.zone == Zone::Exile
+                && o.exiled_with.is_some_and(|(src, sz)| {
+                    self.obj(src).zone == Zone::Battlefield
+                        && self.obj(src).zcc == sz
+                        && self.obj(src).controller == seat
+                        && self.obj(src).def.abilities.iter().any(|a| match a {
+                            AbilityDef::SimpleStaticAbility { effects, .. } => effects.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    EffectDef::KheruPlayExiledEffect | EffectDef::ColfenorsPlansPlayExiledEffect
+                                )
+                            }),
+                            _ => false,
+                        })
+                }))
+            || (o.zone == Zone::Exile
+                && !o.def.is(CardType::Creature)
+                && o.counter("fetch") > 0
+                && self.any_static(|g, src, e| {
+                    matches!(e, EffectDef::HaldanCastFromExileEffect) && g.obj(src).controller == seat
+                }))
     }
 
     pub fn any_static(&self, mut f: impl FnMut(&Game, ObjId, &EffectDef) -> bool) -> bool {
@@ -4197,14 +6190,19 @@ impl Game {
                 AbilityDef::SimpleStaticAbility { effects, .. } => effects.iter().any(|e| f(self, *src, e)),
                 _ => false,
             })
-        }) || self.grants.iter().any(|g| match &g.ability {
-            // a static ability a resolved effect gave a permanent (backup's)
-            AbilityDef::SimpleStaticAbility { effects, .. } => {
-                let o = self.obj(g.target);
-                o.zone == Zone::Battlefield && o.zcc == g.zcc && effects.iter().any(|e| f(self, g.target, e))
-            }
-            _ => false,
-        })
+        }) || self
+            .grants
+            .iter()
+            .chain(self.grants_eoc.iter())
+            .chain(self.grants_until_next_eot.iter().map(|(_, _, g)| g))
+            .any(|g| match &g.ability {
+                // a static ability a resolved effect gave a permanent (backup's)
+                AbilityDef::SimpleStaticAbility { effects, .. } => {
+                    let o = self.obj(g.target);
+                    o.zone == Zone::Battlefield && o.zcc == g.zcc && effects.iter().any(|e| f(self, g.target, e))
+                }
+                _ => false,
+            })
     }
 
     /// `any_static` for the command zone: the static abilities of emblems
@@ -4307,6 +6305,10 @@ impl Game {
             _ => false,
         }) || crate::rules::cards::must_attack(self, id)
             || self.goaded.iter().any(|(t, z, _)| *t == id && *z == o.zcc)
+            || self.goaded_forever.iter().any(|(t, z, _)| *t == id && *z == o.zcc)
+            || self.goaded_until_source_leaves.iter().any(|&(t, tz, src, sz, _)| {
+                t == id && tz == o.zcc && self.obj(src).zone == Zone::Battlefield && self.obj(src).zcc == sz
+            })
             || self.eot_effects.iter().any(|(e, you, src)| match e {
                 // "attack this turn if able" (Bident of Thassa): `AttackedThisTurnWatcher`'s creatures are done
                 EffectDef::AttacksIfAbleAllEffect { filter, this_turn: true } => {
@@ -4319,6 +6321,14 @@ impl Game {
                 .attacks_if_able_next
                 .iter()
                 .any(|(you, filter, src)| self.filter_matches(filter, *you, Some(*src), id))
+            || (self.active_must_attack_eot && self.active == Some(o.controller))
+            || self.gideon_must_attack.iter().any(|&(opp, gid, gz, created)| {
+                opp == o.controller
+                    && self.active == Some(opp)
+                    && self.turn > created
+                    && self.obj(gid).zone == Zone::Battlefield
+                    && self.obj(gid).zcc == gz
+            })
     }
 
     pub fn cant_attack_or_block(&self, id: ObjId) -> bool {
@@ -4331,6 +6341,22 @@ impl Game {
                 g.filter_matches(filter, g.obj(src).controller, Some(src), id)
             }
             _ => false,
+        }) {
+            return true;
+        }
+        if self.cant_attack_block_while_controlled.iter().any(|(t, tz, src, sz, ctrl)| {
+            *t == id
+                && *tz == o.zcc
+                && self.obj(*src).zone == Zone::Battlefield
+                && self.obj(*src).zcc == *sz
+                && self.obj(*src).controller == *ctrl
+        }) {
+            return true;
+        }
+        if self.any_static(|g, src, e| {
+            matches!(e, EffectDef::IgnoreableAuraRestrictionEffect)
+                && g.attached(src) == Some(id)
+                && !g.ignored_sources_eot.contains(&(src, g.obj(src).zcc, o.controller))
         }) {
             return true;
         }
@@ -4378,8 +6404,31 @@ impl Game {
     pub fn flashbacks(&self, id: ObjId) -> Vec<(usize, CardDef)> {
         let o = self.obj(id);
         let mut out = Vec::new();
-        if let Some(f) = o.def.flashback() {
+        if o.zone == Zone::Graveyard && self.graveyard_loses_abilities() {
+            return out;
+        }
+        if let Some(mut f) = o.def.flashback() {
             let k = o.def.abilities.iter().position(|a| matches!(a, AbilityDef::FlashbackAbility { .. }));
+            if k.is_some_and(|idx| {
+                matches!(
+                    o.def.abilities.get(idx),
+                    Some(AbilityDef::FlashbackAbility { commander_mv_discount: true, .. })
+                )
+            }) {
+                let owner = o.owner;
+                let max_mv = self
+                    .battlefield
+                    .iter()
+                    .chain(self.command.iter())
+                    .filter(|c| {
+                        let co = self.obj(**c);
+                        co.is_commander && co.owner == owner
+                    })
+                    .map(|c| self.obj(*c).def.mana_value())
+                    .max()
+                    .unwrap_or(0);
+                f.cost.generic = f.cost.generic.saturating_sub(max_mv);
+            }
             out.push((k.unwrap_or(1), f));
         }
         if o.flashback_turn == Some(self.turn) {
@@ -4393,12 +6442,42 @@ impl Game {
                 CardDef { cost, printed_cost: Some(o.def.printed().clone()), ..(*o.def).clone() },
             ));
         }
+        if o.harmonize_turn == Some(self.turn) {
+            let mut spell = o.def.spell.clone();
+            spell.costs.push(crate::card::CostDef::HarmonizeCost);
+            out.push((
+                o.def.abilities.len() + usize::from(o.flashback_turn == Some(self.turn)),
+                CardDef {
+                    cost: o.def.cost.clone(),
+                    printed_cost: Some(o.def.printed().clone()),
+                    spell,
+                    ..(*o.def).clone()
+                },
+            ));
+        }
         // a static that gives the cards of its filter in its controller's graveyard flashback (Lier's, Iroh's own
         // layer 6 effects: `addOtherAbility` of a `FlashbackAbility`, for the card's mana cost or `cost`), after
         // what it gained this turn
         if o.zone == Zone::Graveyard {
             let owner = o.owner;
             let mut granted: Vec<Option<String>> = Vec::new();
+            for a in &o.def.abilities {
+                let AbilityDef::SimpleStaticAbility { effects, graveyard: true, .. } = a else { continue };
+                for e in effects {
+                    let e = match e {
+                        EffectDef::ConditionalContinuousEffect { effect, condition } => {
+                            if !self.condition_holds(Some(condition), owner, id) {
+                                continue;
+                            }
+                            &**effect
+                        }
+                        _ => e,
+                    };
+                    if let EffectDef::GraveyardGainFlashbackSourceEffect { cost } = e {
+                        granted.push(Some(cost.clone()));
+                    }
+                }
+            }
             self.any_static(|g, src, e| {
                 if let EffectDef::GraveyardFlashbackEffect { filter, cost, your_turn } = e {
                     if g.obj(src).controller == owner
@@ -4410,7 +6489,9 @@ impl Game {
                 }
                 false
             });
-            let first = o.def.abilities.len() + usize::from(o.flashback_turn == Some(self.turn));
+            let first = o.def.abilities.len()
+                + usize::from(o.flashback_turn == Some(self.turn))
+                + usize::from(o.harmonize_turn == Some(self.turn));
             for (k, c) in granted.into_iter().enumerate() {
                 let cost = match c {
                     Some(c) => crate::card::ManaCost::parse(&c).unwrap_or_default(),
@@ -4429,20 +6510,20 @@ impl Game {
     /// that's gone keeps its index
     fn remap_abilities(&mut self, id: ObjId, map: &[Option<usize>]) {
         let moved = |i: usize| map.get(i).copied().flatten().unwrap_or(i);
-        let on_stack = self.stack.iter().any(|t| t.card == id && t.ability.is_some());
+        let on_stack = self.stack.iter().any(|t| t.card == id && t.ability.is_some() && t.def.is_none());
         if on_stack {
             for t in Arc::make_mut(&mut self.stack).iter_mut() {
-                if let (true, Some((i, z))) = (t.card == id, t.ability) {
+                if let (true, Some((i, z)), true) = (t.card == id, t.ability, t.def.is_none()) {
                     t.ability = Some((moved(i), z));
                 }
             }
         }
         for t in self.pending.iter_mut() {
-            if let (true, Some((i, z))) = (t.card == id, t.ability) {
+            if let (true, Some((i, z)), true) = (t.card == id, t.ability, t.def.is_none()) {
                 t.ability = Some((moved(i), z));
             }
         }
-        for (o, _, i) in self.triggered_this_turn.iter_mut() {
+        for (o, _, i) in self.triggered_this_turn.iter_mut().chain(self.triggered_this_game.iter_mut()) {
             if *o == id {
                 *i = moved(*i);
             }
@@ -4488,6 +6569,20 @@ impl Game {
             } else {
                 o.def.colors.clone()
             };
+        let celestial_seat = if o.zone == Zone::Battlefield || o.zone == Zone::Stack { o.controller } else { o.owner };
+        if !o.def.is(CardType::Land)
+            && self.battlefield.iter().any(|&src| {
+                self.obj(src).controller == celestial_seat
+                    && self.obj(src).def.abilities.iter().any(|a| match a {
+                        AbilityDef::SimpleStaticAbility { effects, .. } => {
+                            effects.iter().any(|e| matches!(e, EffectDef::CelestialDawnToWhiteEffect))
+                        }
+                        _ => false,
+                    })
+            })
+        {
+            return vec![crate::card::Color::W];
+        }
         for (target, zcc, cols, retain, _) in &self.color_overrides {
             if *target == id && *zcc == o.zcc {
                 if *retain {
@@ -4509,6 +6604,10 @@ impl Game {
                         for e in effects {
                             if let EffectDef::SetCardColorAttachedEffect { colors } = e {
                                 out = colors.clone();
+                            } else if matches!(e, EffectDef::SetChosenColorAttachedEffect) {
+                                if let Some(c) = self.obj(*src).chosen_color {
+                                    out = vec![c];
+                                }
                             }
                         }
                     }
@@ -4671,7 +6770,7 @@ impl Game {
         }
         sources.extend(self.battlefield.iter().copied());
         let fired = self.triggers(sources, |g, src, you, t| match t {
-            Trigger::ZoneBatch { from: f, to: tt, filter, who, cards, not_dying } => {
+            Trigger::ZoneBatch { from: f, to: tt, filter, who, cards, not_dying, not_played_land } => {
                 let when = match at {
                     ZoneBatchAt::Left => !*cards,
                     ZoneBatchAt::Moved => *cards || from != Zone::Battlefield,
@@ -4679,8 +6778,10 @@ impl Game {
                 };
                 when && (f.is_empty() || f == fz)
                     && (tt.is_empty() || tt == tz)
+                    && !(tt == "library" && from == Zone::Library)
                     && !(*cards && token)
                     && !(*not_dying && to == Zone::Graveyard)
+                    && !(*not_played_land && g.obj(id).played_as_land)
                     && Game::whose(who, you, seat)
                     && g.filter_matches(filter, you, Some(src), id)
             }
@@ -4733,7 +6834,7 @@ impl Game {
     pub fn whose(who: &str, you: Seat, seat: Seat) -> bool {
         match who {
             "you" => you == seat,
-            "opponent" => you != seat,
+            "opponent" | "not_you" => you != seat,
             _ => true,
         }
     }
@@ -4745,9 +6846,35 @@ impl Game {
             Amount::Of(v) => match v {
                 Value::Card { handler } => handler.f()(self, you, source, x),
                 Value::X => x,
+                Value::DevouredCreatures { factor } => self.obj(source).devoured * *factor,
+                Value::ConvokedCount => self.obj(source).convoked.len() as i32,
+                Value::Parley => self
+                    .players
+                    .iter()
+                    .filter(|p| !p.lost)
+                    .filter_map(|p| p.library.first())
+                    .filter(|c| !self.obj(**c).is(CardType::Land))
+                    .count() as i32,
+                Value::AttackersCount => {
+                    self.battlefield.iter().filter(|id| self.obj(**id).attacking.is_some()).count() as i32
+                }
                 Value::Permanents { filter } => {
                     self.battlefield.iter().filter(|id| self.filter_matches(filter, you, Some(source), **id)).count()
                         as i32
+                }
+                Value::EnergySpentOrLostThisTurn => self.player(you).energy_spent_this_turn,
+                Value::FacedDilemma => self.watch.faced_dilemma.iter().filter(|&&s| s == you).count() as i32,
+                Value::TargetToughnessMinusOne => {
+                    match self.resolving_item.as_ref().and_then(|i| i.targets.first()?.first().copied()) {
+                        Some(Target::Obj(o)) => self.power_toughness(o).1 - 1,
+                        _ => 0,
+                    }
+                }
+                Value::TargetToughness => {
+                    match self.resolving_item.as_ref().and_then(|i| i.targets.first()?.first().copied()) {
+                        Some(Target::Obj(o)) => self.power_toughness(o).1,
+                        _ => 0,
+                    }
                 }
                 Value::CardsInHand => self.player(you).hand.len() as i32,
                 Value::ActivePlayerCardsInHand => self.active.map_or(0, |a| self.player(a).hand.len() as i32),
@@ -4805,6 +6932,44 @@ impl Game {
                         _ => 0,
                     }
                 }
+                Value::TargetedPlayersCreatureCount => {
+                    self.resolving_item.as_ref().and_then(|i| i.targets.first()).map_or(0, |group| {
+                        group
+                            .iter()
+                            .filter_map(|t| match t {
+                                Target::Player(p) => Some(*p),
+                                _ => None,
+                            })
+                            .map(|p| {
+                                self.battlefield
+                                    .iter()
+                                    .filter(|id| {
+                                        self.obj(**id).controller == p && self.has_type(**id, CardType::Creature)
+                                    })
+                                    .count() as i32
+                            })
+                            .sum()
+                    })
+                }
+                Value::CursesOnActivePlayer => self.active.map_or(0, |active| {
+                    self.battlefield
+                        .iter()
+                        .filter(|id| self.has_subtype(**id, "Curse") && self.attached_player(**id) == Some(active))
+                        .count() as i32
+                }),
+                Value::OpponentsCorrupted => (0..self.seats())
+                    .filter(|p| {
+                        *p != you
+                            && self
+                                .player(*p)
+                                .counters
+                                .iter()
+                                .filter(|(k, _)| k == "poison")
+                                .map(|(_, c)| *c)
+                                .sum::<i32>()
+                                >= 3
+                    })
+                    .count() as i32,
                 Value::TargetManaValue => self
                     .resolving_item
                     .as_ref()
@@ -4816,6 +6981,48 @@ impl Game {
                 Value::OpponentsLostLife => {
                     (0..self.seats()).filter(|p| *p != you && self.player(*p).life_lost > 0).count() as i32
                 }
+                Value::OpponentLifeLost => {
+                    (0..self.seats()).filter(|p| *p != you).map(|p| self.player(p).life_lost).max().unwrap_or(0)
+                }
+                Value::CountersOnPermanents { counter, filter } => self
+                    .battlefield
+                    .iter()
+                    .filter(|id| self.filter_matches(filter, you, Some(source), **id))
+                    .map(|id| {
+                        if counter.is_empty() {
+                            self.obj(*id).counters.iter().map(|(_, n)| (*n).max(0)).sum::<i32>()
+                        } else {
+                            self.obj(*id).counter(counter).max(0)
+                        }
+                    })
+                    .sum(),
+                Value::TargetPlayerGraveyardCards { filter } => {
+                    match self.resolving_item.as_ref().and_then(|i| i.targets.first()?.first().copied()) {
+                        Some(Target::Player(p)) => self
+                            .player(p)
+                            .graveyard
+                            .iter()
+                            .filter(|id| self.filter_matches(filter, you, Some(source), **id))
+                            .count() as i32,
+                        _ => 0,
+                    }
+                }
+                Value::Max { a, b } => self.value(a, you, source, x).max(self.value(b, you, source, x)),
+                Value::ManaInPool { color } => {
+                    let pool = &self.player(you).mana_pool;
+                    match color {
+                        Some(crate::card::Color::W) => pool.colored[0] as i32,
+                        Some(crate::card::Color::U) => pool.colored[1] as i32,
+                        Some(crate::card::Color::B) => pool.colored[2] as i32,
+                        Some(crate::card::Color::R) => pool.colored[3] as i32,
+                        Some(crate::card::Color::G) => pool.colored[4] as i32,
+                        None => pool.colorless as i32,
+                    }
+                }
+                Value::CostRevealedManaValue => self
+                    .resolving_item
+                    .as_ref()
+                    .map_or(0, |i| i.cost_revealed.iter().map(|c| self.obj(*c).def.mana_value() as i32).sum()),
                 Value::CardsInGraveyard { filter, all } => (0..self.seats())
                     .filter(|s| *all || *s == you)
                     .flat_map(|s| self.player(s).graveyard.iter())
@@ -4854,6 +7061,13 @@ impl Game {
                 // (`getSourcePermanentOrLKI`: as it last was on the battlefield, once it's gone)
                 Value::SourceMutatedCount => self.obj(source).merged.len() as i32,
                 Value::ControllerLife => self.player(you).life,
+                Value::ControllerLifeDivided { divisor } => {
+                    if *divisor > 0 {
+                        self.player(you).life / divisor
+                    } else {
+                        0
+                    }
+                }
                 Value::TotalPower { filter } => self
                     .battlefield
                     .iter()
@@ -4967,15 +7181,26 @@ impl Game {
                 }
                 Value::NonlandsEntered => self.player(you).nonlands_entered as i32,
                 Value::Descended => self.player(you).descended as i32,
+                Value::HalfHighestOpponentLife => {
+                    let max = (0..self.seats())
+                        .filter(|&p| p != you && !self.player(p).lost)
+                        .map(|p| self.player(p).life)
+                        .max()
+                        .unwrap_or(0);
+                    if max > 0 {
+                        (max + 1) / 2
+                    } else {
+                        0
+                    }
+                }
                 Value::DifferentNames { filter } => {
-                    let mut names: Vec<&str> = Vec::new();
+                    let mut names: Vec<String> = Vec::new();
                     for b in self.battlefield.iter() {
-                        let o = self.obj(*b);
-                        if !o.face_down
+                        if !self.obj(*b).face_down
                             && self.filter_matches(filter, you, Some(source), *b)
-                            && !names.contains(&o.name())
+                            && !names.contains(&self.name(*b))
                         {
-                            names.push(o.name());
+                            names.push(self.name(*b));
                         }
                     }
                     names.len() as i32
@@ -5035,6 +7260,14 @@ impl Game {
                 Value::ColorsSpent => self.obj(source).spent_colors.iter().filter(|n| **n > 0).count() as i32,
                 Value::ManaSpent => self.obj(source).mana_spent as i32,
                 Value::KickedCount => self.kicked_count_of(source) as i32,
+                Value::OtherSpellsCastThisTurn => {
+                    let n: i32 = self.players.iter().map(|p| p.spells_cast as i32).sum();
+                    if self.obj(source).zone == Zone::Stack {
+                        (n - 1).max(0)
+                    } else {
+                        n
+                    }
+                }
                 Value::EachTwoSpent { color } => self.obj(source).spent_colors[color.index()] as i32 / 2,
                 Value::SourceCountersAny => {
                     let o = self.obj(source);
@@ -5045,22 +7278,162 @@ impl Game {
                     }
                 }
                 Value::Sum { xs } => xs.iter().map(|a| self.value(a, you, source, x)).sum(),
-                Value::Devotion { c, c2 } => self
-                    .battlefield
+                Value::ControllerLifeDiv { d } => (self.player(you).life / (*d).max(1)).max(0),
+                Value::ExiledCostManaValue => self
+                    .resolving_item
+                    .as_ref()
+                    .map_or(0, |it| it.cost_exiled.iter().map(|&c| self.obj(c).def.mana_value() as i32).sum()),
+                Value::SacrificedAllCount { mult } => self
+                    .sacrificed_by_source
                     .iter()
-                    // a transformed permanent's back face has no mana symbols (its mana value is still its front's)
-                    .filter(|b| {
-                        let o = self.obj(**b);
-                        o.controller == you && o.front.as_ref().is_none_or(|f| f.transform_back.is_none())
-                    })
-                    .map(|b| {
-                        let cost = &self.obj(*b).def.cost;
-                        (match c2 {
-                            Some(c2) => cost.symbols_of_either(*c, *c2),
-                            None => cost.symbols_of(*c),
-                        }) as i32
-                    })
-                    .sum(),
+                    .rev()
+                    .find(|(s, _)| *s == source)
+                    .map_or(0, |(_, n)| (*n) * (*mult)),
+                Value::ControllerSpellsCastThisTurn => self.player(you).spells_cast as i32,
+                Value::CastSpellMvMinusManaPaid => self
+                    .resolving_item
+                    .as_ref()
+                    .and_then(|i| i.cast_spell)
+                    .map_or(0, |sp| (x - self.obj(sp).mana_spent as i32).abs()),
+                Value::EmergeSacrificedToughness => self.obj(source).emerged_toughness.unwrap_or(1),
+                Value::DiedCountersTotal => self.resolving_item.as_ref().map_or(0, |i| i.died_counters),
+                Value::DevouredSubtypeCount { subtype, factor } => {
+                    self.obj(source).devoured_subtypes.iter().filter(|s| s.eq_ignore_ascii_case(subtype)).count() as i32
+                        * *factor
+                }
+                Value::TurnsBegun => self.player(you).turns_begun,
+                Value::SourceRegeneratedCount => {
+                    let zcc = self.obj(source).zcc;
+                    self.watch.regenerated.iter().filter(|&&(o, z)| o == source && z == zcc).count() as i32
+                }
+                Value::CastGreatestPower { mult, require_exile } => {
+                    let o = self.obj(source);
+                    if *require_exile && o.cast_from != Some(Zone::Exile) {
+                        0
+                    } else {
+                        o.cast_greatest_power * *mult
+                    }
+                }
+                Value::DesertManaSpent => self.obj(source).desert_spent as i32,
+                Value::ForetoldInExileTimesTwo => {
+                    let n = self
+                        .exile
+                        .iter()
+                        .filter(|&&c| self.obj(c).owner == you && self.obj(c).foretold_turn.is_some())
+                        .count() as i32;
+                    n * 2
+                }
+                Value::ChargeCountersPlusThree => self.obj(source).counter("charge") + 3,
+                Value::ActivePlayerUntappedLands => {
+                    let act = self.active.unwrap_or(you);
+                    self.battlefield
+                        .iter()
+                        .filter(|&&p| {
+                            self.obj(p).controller == act && self.has_type(p, CardType::Land) && !self.obj(p).tapped
+                        })
+                        .count() as i32
+                }
+                Value::BellBorcaMaxExiledMv => self.watch.max_exiled_mv_this_turn,
+                Value::CaveManaSpent => self.obj(source).cave_spent as i32,
+                Value::Snowblind { is_y } => {
+                    let Some(c) = self.attached(source) else { return 0 };
+                    let count_for = if let Some(def) = self.obj(c).attacking { def } else { self.obj(c).controller };
+                    let x_val = self
+                        .battlefield
+                        .iter()
+                        .filter(|b| {
+                            self.obj(**b).controller == count_for
+                                && self.has_type(**b, CardType::Land)
+                                && self.has_supertype(**b, "SNOW")
+                        })
+                        .count() as i32;
+                    if *is_y {
+                        if self.snowblind_guard.get() {
+                            return 0;
+                        }
+                        self.snowblind_guard.set(true);
+                        let t = self.power_toughness(c).1;
+                        self.snowblind_guard.set(false);
+                        -(x_val.min(t - 1))
+                    } else {
+                        -x_val
+                    }
+                }
+                Value::WebSlungMv => self.obj(source).web_slung_mv,
+                Value::TokensCreatedSubtypeThisTurn { subtype } => self
+                    .watch
+                    .tokens_created_subtypes
+                    .iter()
+                    .filter(|(s, st)| *s == you && st.eq_ignore_ascii_case(subtype))
+                    .count() as i32,
+                Value::PlayersDealtCombatDamageThisTurn => {
+                    let mut players: Vec<Seat> = Vec::new();
+                    for d in &self.watch.damage {
+                        if d.combat && d.amount > 0 {
+                            if let Target::Player(p) = d.to {
+                                if !players.contains(&p) {
+                                    players.push(p);
+                                }
+                            }
+                        }
+                    }
+                    players.len() as i32
+                }
+                Value::SeizeTheStorm => {
+                    let gy = self
+                        .player(you)
+                        .graveyard
+                        .iter()
+                        .filter(|&&c| self.has_type(c, CardType::Instant) || self.has_type(c, CardType::Sorcery))
+                        .count() as i32;
+                    let ex = self
+                        .exile
+                        .iter()
+                        .filter(|&&c| {
+                            self.obj(c).owner == you
+                                && self
+                                    .obj(c)
+                                    .def
+                                    .abilities
+                                    .iter()
+                                    .any(|a| matches!(a, AbilityDef::FlashbackAbility { .. }))
+                        })
+                        .count() as i32;
+                    gy + ex
+                }
+                Value::DiscardedCostManaValue => self.resolving_item.as_ref().map_or(0, |i| i.discarded_cost_mv),
+                Value::Devotion { c, c2 } => {
+                    let base: i32 = self
+                        .battlefield
+                        .iter()
+                        // a transformed permanent's back face has no mana symbols (its mana value is still its front's)
+                        .filter(|b| {
+                            let o = self.obj(**b);
+                            o.controller == you && o.front.as_ref().is_none_or(|f| f.transform_back.is_none())
+                        })
+                        .map(|b| {
+                            let cost = &self.obj(*b).def.cost;
+                            (match c2 {
+                                Some(c2) => cost.symbols_of_either(*c, *c2),
+                                None => cost.symbols_of(*c),
+                            }) as i32
+                        })
+                        .sum();
+                    let extra = self
+                        .battlefield
+                        .iter()
+                        .filter(|b| {
+                            let o = self.obj(**b);
+                            o.controller == you
+                                && self.abilities_lost_at(**b).is_none()
+                                && o.def.abilities.iter().any(|a| {
+                                    matches!(a, AbilityDef::SimpleStaticAbility { effects, .. }
+                                        if effects.iter().any(|e| matches!(e, EffectDef::IncreaseDevotionEffect)))
+                                })
+                        })
+                        .count() as i32;
+                    base + extra
+                }
                 Value::TotalPermanentsManaValue { filter } => self
                     .battlefield
                     .iter()
@@ -5075,6 +7448,14 @@ impl Game {
                     .filter(|o| self.obj(*o).controller == you)
                     .map(|o| self.obj(o).def.cost.colored[c.index()] as i32)
                     .sum(),
+                Value::MaxCreaturePowerAllGraveyards => self
+                    .players
+                    .iter()
+                    .flat_map(|p| p.graveyard.iter().copied())
+                    .filter(|&c| self.obj(c).def.is(CardType::Creature))
+                    .map(|c| self.obj(c).def.power)
+                    .max()
+                    .unwrap_or(0),
             },
         }
     }
@@ -5144,6 +7525,121 @@ impl Game {
         let Some(c) = condition else { return true };
         match c {
             Condition::Card { handler } => handler.f()(self, you, source),
+            Condition::ControlledCreatureFoughtThisTurn => self.battlefield.iter().any(|&id| {
+                self.obj(id).controller == you
+                    && self.has_type(id, CardType::Creature)
+                    && self.watch.fought_this_turn.contains(&id)
+            }),
+            Condition::AttackerEnlistedThisCombat => {
+                let attacker = self
+                    .resolving_item
+                    .as_ref()
+                    .or(self.checking_item.as_ref())
+                    .and_then(|t| t.targets.first()?.first())
+                    .and_then(|t| match t {
+                        Target::Obj(id) => Some(*id),
+                        _ => None,
+                    })
+                    .or(self.current_attacker);
+                attacker.is_some_and(|a| {
+                    let zcc = self.obj(a).zcc;
+                    self.watch.enlisted_this_combat.contains(&(a, zcc))
+                })
+            }
+            Condition::TargetWasAttacking => {
+                let target_obj = self
+                    .resolving_item
+                    .as_ref()
+                    .or(self.checking_item.as_ref())
+                    .and_then(|t| t.targets.first()?.first())
+                    .and_then(|t| match t {
+                        Target::Obj(id) => Some(*id),
+                        _ => None,
+                    });
+                target_obj.is_some_and(|id| {
+                    if self.obj(id).zone == Zone::Battlefield {
+                        self.obj(id).attacking.is_some()
+                    } else {
+                        self.watch.left_battlefield.iter().rev().find(|l| l.id == id).is_some_and(|l| l.attacking)
+                    }
+                })
+            }
+            Condition::FirstSpellCastGame => self.player(you).cast_this_game.is_empty(),
+            Condition::FacedDilemma => self.watch.faced_dilemma.contains(&you),
+            Condition::OpponentSearchedLibraryThisTurn => self.watch.searched_own_library.iter().any(|&s| s != you),
+            Condition::NoncreatureDestroyedByOpponentThisTurn => {
+                self.watch.noncreature_destroyed_by_opponent.contains(&you)
+            }
+            Condition::CreatureSpellCounteredByOpponentThisTurn => {
+                self.watch.creature_spell_countered_by_opponent.contains(&you)
+            }
+            Condition::SourcePowerParity { odd } => {
+                let p = if self.obj(source).zone == Zone::Battlefield { self.power_toughness(source).0 } else { 0 };
+                if *odd {
+                    p.rem_euclid(2) == 1
+                } else {
+                    p.rem_euclid(2) == 0
+                }
+            }
+            Condition::UsedGraveyardThisTurn => self.watch.used_graveyard.contains(&you),
+            Condition::TopLibraryCardHasColor { color } => {
+                self.player(you).library.first().is_some_and(|c| self.colors(*c).contains(color))
+            }
+            Condition::EnergySpentOrLostThisTurnAtLeast { n } => self.player(you).energy_spent_this_turn >= *n,
+            Condition::AttachedGreatestPower => {
+                self.attached(source).filter(|c| self.obj(*c).zone == Zone::Battlefield).is_some_and(|c| {
+                    let p = self.power_toughness(c).0;
+                    !self
+                        .battlefield
+                        .iter()
+                        .any(|b| self.has_type(*b, CardType::Creature) && self.power_toughness(*b).0 > p)
+                })
+            }
+            Condition::AttachedDealtCombatDamageToCreatureThisTurn => {
+                self.attached(source).or_else(|| self.obj(source).lki_attached_to.map(|(a, _)| a)).is_some_and(|c| {
+                    let cz = self.obj(c).zcc;
+                    self.watch.damage.iter().any(|d| d.combat && d.to_creature && d.source == c && d.source_zcc == cz)
+                })
+            }
+            Condition::PlayersInGameAtLeast { n } => self.players.iter().filter(|p| !p.lost).count() >= *n,
+            Condition::SourceStartedTurnUntapped => self.watch.started_untapped.contains(&source),
+            Condition::OilRemovedOrDiedThisTurn => self.watch.oil_removed || self.watch.oil_died.contains(&you),
+            Condition::CreatureCardLeftYourGyThisTurn => self.watch.creature_left_gy.contains(&you),
+            Condition::PlayerAttackedYouLastTurn => {
+                self.players.iter().any(|p| !p.lost && p.attacked_players_last_turn.contains(&you))
+            }
+            Condition::DamagedPlayerAttackedYouLastTurn => {
+                let opp = self.opponent(you);
+                self.player(opp).attacked_players_last_turn.contains(&you)
+            }
+            Condition::NotCombatDamagedSinceLastTurn => !self.player(you).combat_damaged_since_last_turn,
+            Condition::DiceRolledThisTurnAtLeast { n } => {
+                self.watch.dice_rolled.iter().filter(|&&s| s == you).count() >= *n
+            }
+            Condition::CastSpellPaidByTreasure => self
+                .checking_item
+                .as_ref()
+                .or(self.resolving_item.as_ref())
+                .and_then(|i| i.cast_spell)
+                .is_some_and(|sp| self.obj(sp).treasure_spent > 0),
+            Condition::SourceRegeneratedThisTurn => {
+                let zcc = self.obj(source).zcc;
+                self.watch.regenerated.iter().any(|&(o, z)| o == source && z == zcc)
+            }
+            Condition::OpponentHasMoreCardsInHand { diff } => {
+                let my_hand = self.player(you).hand.len();
+                (0..self.seats())
+                    .any(|s| s != you && !self.player(s).lost && self.player(s).hand.len() >= my_hand + *diff)
+            }
+            Condition::SourceBlockedOrBeenBlockedSinceLastUpkeep => {
+                let zcc = self.obj(source).zcc;
+                self.player(you).blocked_or_been_blocked_since_upkeep.contains(&(source, zcc))
+            }
+            Condition::AttachedAttackedOrBlockedSinceLastUpkeep => self.attached(source).is_some_and(|att| {
+                let zcc = self.obj(att).zcc;
+                self.player(you).attacked_or_blocked_since_upkeep.contains(&(att, zcc))
+            }),
+            Condition::PlayedOrCastFromNonHandThisTurn => self.watch.played_from_non_hand.contains(&you),
             // a permanent that was cast kicked ("when this enters, if it was kicked")
             Condition::Kicked => {
                 self.obj(source).kicked
@@ -5158,6 +7654,27 @@ impl Game {
             Condition::Evoked => self.obj(source).evoked,
             Condition::ProwlCostWasPaid => self.obj(source).prowled,
             Condition::SourceOnBattlefield => self.obj(source).zone == Zone::Battlefield,
+            Condition::SourceInZones { zones } => {
+                let z = self.obj(source).zone;
+                zones.iter().any(|name| {
+                    matches!(
+                        (name.as_str(), z),
+                        ("BATTLEFIELD", Zone::Battlefield)
+                            | ("GRAVEYARD", Zone::Graveyard)
+                            | ("EXILED", Zone::Exile)
+                            | ("HAND", Zone::Hand)
+                            | ("COMMAND", Zone::Command)
+                    )
+                })
+            }
+            Condition::SourceOnBattlefieldOrCommandZone => {
+                matches!(self.obj(source).zone, Zone::Battlefield | Zone::Command)
+            }
+            Condition::DevouredCreatures { cmp, n } => cmp.holds(self.obj(source).devoured, *n),
+            Condition::Madness => {
+                let o = self.obj(source);
+                (o.cast || o.zone == Zone::Stack) && o.cast_from == Some(Zone::Exile)
+            }
             Condition::Impending => self.obj(source).impending,
             Condition::ManaColorSpent { color, n } => {
                 let o = self.obj(source);
@@ -5176,6 +7693,27 @@ impl Game {
                     && (o.zone == Zone::Stack || o.cast || (o.zone != Zone::Battlefield && o.cast_lki))
             }
             Condition::Raid => self.player(you).attacked,
+            Condition::AvatarAangAllFourBends => {
+                self.bending_this_turn.iter().any(|&(s, mask)| s == you && mask == 0b1111)
+            }
+            Condition::WeatheredSentinelsCanAttackSomeone => (0..self.seats())
+                .any(|s| s != you && !self.player(s).lost && self.player(s).attacked_players_last_turn.contains(&you)),
+            Condition::KrovikanVampireDealtDamageDied => {
+                let zcc = self.obj(source).zcc;
+                self.krovikan_died.iter().any(|&(v, vz, _, _)| v == source && vz == zcc)
+            }
+            Condition::DemonOfFatesDesignUnused => {
+                let zcc = self.obj(source).zcc;
+                !self.watch.used_alt_cost_sources.contains(&(source, zcc))
+            }
+            Condition::SourceHasOtherActivatedAbility => self.obj(source).def.abilities.iter().any(|a| {
+                a.activated().is_some()
+                    || (a.mana().is_some()
+                        && !matches!(
+                            a,
+                            AbilityDef::ManaAbility { make: crate::card::ManaMake::TazriCreatureColors, .. }
+                        ))
+            }),
             Condition::CitysBlessing => self.player(you).citys_blessing,
             Condition::MaxSpeed => self.player(you).speed >= 4,
             // (Java's `StoriedContinuousEffect` gives it as effects apply, before the engine's next state check)
@@ -5187,6 +7725,23 @@ impl Game {
             // or more spells last turn"
             Condition::NoSpellsLastTurn => self.turn >= 2 && self.players.iter().all(|p| p.spells_cast_last_turn == 0),
             Condition::TwoSpellsLastTurn => self.players.iter().any(|p| p.spells_cast_last_turn >= 2),
+            Condition::TargetPlayerLifeAtMost { n } => self
+                .resolving_item
+                .as_ref()
+                .and_then(|it| it.targets.first().and_then(|ts| ts.first()))
+                .and_then(|t| if let Target::Player(p) = t { Some(*p) } else { None })
+                .is_some_and(|p| self.player(p).life <= *n),
+            Condition::TriggersLimitEachGame { .. } => true,
+            Condition::CreaturesDiedThisTurnAtLeast { n } => self.creatures_died >= *n,
+            Condition::PlayersLostGameAtLeast { n } => self.players.iter().filter(|p| p.lost).count() as u32 >= *n,
+            Condition::SacrificedSubtypeThisTurnAtLeast { subtype, n } => {
+                self.watch
+                    .sacrificed_subtypes
+                    .iter()
+                    .filter(|(s, subs)| *s == you && subs.iter().any(|x| x.eq_ignore_ascii_case(subtype)))
+                    .count() as u32
+                    >= *n
+            }
             Condition::Revolt => self.player(you).permanent_left,
             Condition::MyTurnBeforeAttackersDeclared => {
                 self.active == Some(you)
@@ -5194,6 +7749,45 @@ impl Game {
                         self.step,
                         Some(Step::Untap | Step::Upkeep | Step::Draw | Step::PrecombatMain | Step::BeginCombat)
                     )
+            }
+            Condition::BeforeAttackersDeclared => {
+                matches!(
+                    self.step,
+                    Some(Step::Untap | Step::Upkeep | Step::Draw | Step::PrecombatMain | Step::BeginCombat)
+                )
+            }
+            Condition::EqualPermanentsAsOpponent => {
+                let mine = self.battlefield.iter().filter(|&&o| self.obj(o).controller == you).count();
+                (0..self.seats())
+                    .filter(|&s| s != you && !self.player(s).lost)
+                    .any(|s| self.battlefield.iter().filter(|&&o| self.obj(o).controller == s).count() == mine)
+            }
+            Condition::NotActivatedExhaustThisTurn => !self.watch.exhaust_activated.contains(&you),
+            Condition::TargetCreaturePowerAtLeast { n } => {
+                self.resolving_item.as_ref().and_then(|i| i.targets.first()?.first().copied()).is_some_and(
+                    |t| match t {
+                        Target::Obj(o) => self.obj(o).zone == Zone::Battlefield && self.power_toughness(o).0 >= *n,
+                        Target::Player(_) => false,
+                    },
+                )
+            }
+            Condition::SourceAndTwoOtherAttackedThisCombat => {
+                self.combat_groups.iter().any(|g| g.attacker == source)
+                    && self.combat_groups.iter().filter(|g| g.attacker != source).count() >= 2
+            }
+            Condition::AllLandsAreSubtype { subtype } => {
+                let mut any = false;
+                let mut all = true;
+                for &o in self.battlefield.iter() {
+                    if self.has_type(o, CardType::Land) {
+                        any = true;
+                        if !self.has_subtype(o, subtype) {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                any && all
             }
             Condition::IsStep { step, only_yours } => {
                 self.step.is_some_and(|st| st.name() == step.as_str()) && (!*only_yours || self.active == Some(you))
@@ -5278,7 +7872,7 @@ impl Game {
                         o.controller == you
                             && o.owner == you
                             && self.has_type(*b, *card_type)
-                            && o.name() == with
+                            && self.name(*b) == *with
                             && (!*attacking || o.attacking.is_some())
                     })
             }
@@ -5331,6 +7925,7 @@ impl Game {
                 self.players.iter().enumerate().any(|(i, p)| i != you && p.noncombat_damaged_last_turn)
             }
             Condition::YouAreMonarch => self.monarch == Some(you),
+            Condition::WasMonarchAtTurnStart => self.monarch_at_turn_start == Some(you),
             Condition::MonarchIsNotSet => self.monarch.is_none(),
             Condition::CardsInAnyLibrary { cmp, n } => {
                 self.players.iter().any(|p| cmp.holds(p.library.len() as i32, *n))
@@ -5396,10 +7991,18 @@ impl Game {
             Condition::MyMainPhase => {
                 self.active == Some(you) && matches!(self.step, Some(Step::PrecombatMain | Step::PostcombatMain))
             }
+            Condition::SorcerySpeed => {
+                self.active == Some(you)
+                    && matches!(self.step, Some(Step::PrecombatMain | Step::PostcombatMain))
+                    && self.stack.is_empty()
+                    && !self.paying_mana
+            }
+            Condition::InstantSpeed => !self.paying_mana,
             Condition::FirstCombatPhase => !self.combat_phase_done,
             Condition::AfterBlockersAreDeclared => {
                 !matches!(self.step, Some(Step::BeginCombat | Step::DeclareAttackers))
             }
+            Condition::AfterCombat => matches!(self.step, Some(Step::PostcombatMain | Step::EndTurn | Step::Cleanup)),
             Condition::Morbid => self.creature_died,
             Condition::CompletedDungeon => !self.player(you).completed_dungeons.is_empty(),
             Condition::Landfall => self.player(you).lands_entered > 0,
@@ -5433,8 +8036,28 @@ impl Game {
             Condition::SourceEnteredThisTurn => self.obj(source).entered_turn == self.turn,
             Condition::StartingTown => self.active == Some(you) && self.turn.div_ceil(self.seats() as u32) <= 3,
             Condition::LifeCompare { who, cmp, n } => (0..self.seats())
-                .filter(|s| if who == "you" { *s == you } else { *s != you })
+                .filter(|s| {
+                    if who == "active" {
+                        self.active == Some(*s)
+                    } else if who == "you" {
+                        *s == you
+                    } else {
+                        *s != you
+                    }
+                })
                 .any(|s| cmp.holds(self.player(s).life, *n)),
+            Condition::Suspended => self.obj(source).suspended && self.obj(source).zone == Zone::Exile,
+            Condition::TopLibraryCardType { card_type } => {
+                self.player(you).library.first().is_some_and(|c| self.has_type(*c, *card_type))
+            }
+            Condition::EachPlayerCardsInHand { cmp, n } => {
+                (0..self.seats()).all(|s| cmp.holds(self.player(s).hand.len() as i32, *n))
+            }
+            Condition::ColorlessManaSpent { n } => {
+                let o = self.obj(source);
+                (o.zone == Zone::Stack || o.cast || (o.zone != Zone::Battlefield && o.cast_lki))
+                    && o.mana_spent.saturating_sub(o.spent_colors.iter().sum::<u32>()) >= *n
+            }
             Condition::Permanents { filter, cmp, n, all } => {
                 let count = self
                     .battlefield
@@ -5447,7 +8070,7 @@ impl Game {
             }
             Condition::SourceCounter { name, n } => {
                 let o = self.obj(source);
-                o.zone == Zone::Battlefield && o.counter(name) >= *n
+                matches!(o.zone, Zone::Battlefield | Zone::Exile) && o.counter(name) >= *n
             }
             Condition::Value { of, cmp, n } => cmp.holds(self.value(of, you, source, 0), *n),
             Condition::CastFrom { zone } => {
@@ -5467,6 +8090,38 @@ impl Game {
             Condition::OpponentPoison { n } => (0..self.seats()).any(|p| {
                 p != you
                     && self.player(p).counters.iter().filter(|(k, _)| k == "poison").map(|(_, c)| *c).sum::<i32>() >= *n
+            }),
+            Condition::AnotherFlyingEnteredThisTurn => self.watch.entered_permanents.iter().any(|(id, _, ctrl)| {
+                *ctrl == you
+                    && *id != source
+                    && self.has_type(*id, CardType::Creature)
+                    && self.has_ability(*id, &AbilityDef::FlyingAbility)
+            }),
+            Condition::AttackedWithSubtypeThisTurn { subtype } => self
+                .attacked_this_turn
+                .iter()
+                .any(|(id, _)| self.obj(*id).controller == you && self.has_subtype(*id, subtype)),
+            Condition::StartingDeckAtLeast { n } => {
+                self.objs.iter().filter(|o| o.owner == you && !o.token && o.zone != Zone::Outside).count() >= *n
+            }
+            Condition::BeforeBlockersOrBeforeCombat => matches!(
+                self.step,
+                Some(
+                    Step::Untap
+                        | Step::Upkeep
+                        | Step::Draw
+                        | Step::PrecombatMain
+                        | Step::BeginCombat
+                        | Step::DeclareAttackers
+                )
+            ),
+            Condition::SacrificedCostMatches { filter } => self.resolving_item.as_ref().is_some_and(|i| {
+                i.sacrificed.first().is_some_and(|&o| self.filter_matches(filter, you, Some(source), o))
+            }),
+            Condition::AttackedPlayerPoisoned => self.combat_groups.iter().filter(|g| g.left.is_none()).any(|g| {
+                self.obj(g.attacker).attacking.is_some_and(|def| {
+                    self.player(def).counters.iter().filter(|(k, _)| k == "poison").map(|(_, c)| *c).sum::<i32>() > 0
+                })
             }),
             Condition::OpponentGraveyard { n } => {
                 (0..self.seats()).any(|p| p != you && self.player(p).graveyard.len() >= *n)
@@ -5499,6 +8154,29 @@ impl Game {
                 .commanders
                 .iter()
                 .any(|c| self.obj(*c).zone == Zone::Battlefield && self.obj(*c).controller == you),
+            Condition::AnyGraveyardAtLeast { n } => {
+                (0..self.seats()).any(|s| !self.player(s).lost && self.player(s).graveyard.len() >= *n)
+            }
+            Condition::SourceDoesntHaveDefender => {
+                self.obj(source).zone == Zone::Battlefield && !self.has_ability(source, &AbilityDef::DefenderAbility)
+            }
+            Condition::JaceLoyaltyAtLeast { n } => {
+                let total: i32 = self
+                    .battlefield
+                    .iter()
+                    .filter(|&&b| {
+                        self.obj(b).controller == you
+                            && self.has_type(b, CardType::Planeswalker)
+                            && self.has_subtype(b, "Jace")
+                    })
+                    .map(|&b| self.obj(b).counter("loyalty"))
+                    .sum();
+                total >= *n
+            }
+            Condition::NoCreatureAttackingYou => !self
+                .battlefield
+                .iter()
+                .any(|&b| self.obj(b).attacking == Some(you) && self.obj(b).attacking_pw.is_none()),
         }
     }
 
@@ -5553,6 +8231,20 @@ impl Game {
                 },
                 EffectDef::ConditionalContinuousEffect { effect, condition } => {
                     g.condition_holds(Some(condition), you, src) && gives(g, effect, src, you, source)
+                }
+                EffectDef::ProtectionFromChosenCardTypeControllerAndCreaturesEffect => {
+                    g.obj(src).chosen_type.as_deref().is_some_and(|ct| match ct {
+                        "Artifact" => g.has_type(source, CardType::Artifact),
+                        "Battle" => g.has_type(source, CardType::Battle),
+                        "Creature" => g.has_type(source, CardType::Creature),
+                        "Enchantment" => g.has_type(source, CardType::Enchantment),
+                        "Instant" => g.has_type(source, CardType::Instant),
+                        "Kindred" => g.has_type(source, CardType::Kindred),
+                        "Land" => g.has_type(source, CardType::Land),
+                        "Planeswalker" => g.has_type(source, CardType::Planeswalker),
+                        "Sorcery" => g.has_type(source, CardType::Sorcery),
+                        _ => false,
+                    })
                 }
                 _ => false,
             }
@@ -5684,6 +8376,16 @@ impl Game {
                             let n = self.player(o.controller).life;
                             p = n;
                             t = n;
+                        } else if count == "chosen_creature_type" {
+                            if let Some(ct) = o.chosen_type.as_deref() {
+                                let n = self
+                                    .battlefield
+                                    .iter()
+                                    .filter(|b| self.has_type(**b, CardType::Creature) && self.has_subtype(**b, ct))
+                                    .count() as i32;
+                                p = n;
+                                t = n;
+                            }
                         }
                         // Harmonious Grovestrider: the lands you control
                         let counted = match count.as_str() {
@@ -5725,7 +8427,12 @@ impl Game {
         let mut power_only: Option<(u64, i32)> = None;
         let mut toughness_only: Option<(u64, i32)> = None;
         let mut dynamic: Vec<(u64, Option<i32>, Option<i32>)> = Vec::new();
-        for b in self.base_pt_sets.iter() {
+        for b in self
+            .base_pt_sets
+            .iter()
+            .chain(self.base_pt_sets_until_turn.iter().map(|(_, b)| b))
+            .chain(self.base_pt_sets_until_upkeep.iter().map(|(_, b)| b))
+        {
             if b.id == id && b.zcc == o.zcc {
                 let v =
                     |a: &Option<crate::card::Amount>| a.as_ref().map(|a| self.value(a, b.controller, b.source, b.x));
@@ -5733,7 +8440,8 @@ impl Game {
             }
         }
         if o.zone == Zone::Battlefield {
-            for a in &o.def.abilities {
+            let orig_len = o.printed_def.as_ref().map_or(o.def.abilities.len(), |orig| orig.abilities.len());
+            for (i, a) in o.def.abilities.iter().enumerate() {
                 if let AbilityDef::SimpleStaticAbility { effects, .. } = a {
                     for e in effects {
                         if let EffectDef::SetBasePtEffect {
@@ -5743,10 +8451,11 @@ impl Game {
                             duration: Duration::WhileOnBattlefield,
                         } = e
                         {
+                            let at = if i >= orig_len { o.entered_at.max(o.base_pt_at) } else { o.entered_at };
                             let v = |a: &Option<crate::card::Amount>| {
                                 a.as_ref().map(|a| self.value(a, o.controller, id, 0))
                             };
-                            dynamic.push((o.entered_at, v(power), v(toughness)));
+                            dynamic.push((at, v(power), v(toughness)));
                         }
                     }
                 }
@@ -5760,7 +8469,7 @@ impl Game {
                 _ => {}
             }
         }
-        for src in self.battlefield.iter() {
+        for src in self.battlefield.iter().chain(self.command.iter()) {
             let s = self.obj(*src);
             for a in &s.def.abilities {
                 if let AbilityDef::SimpleStaticAbility { effects, .. } = a {
@@ -5782,6 +8491,11 @@ impl Game {
                 _ => {}
             }
         }
+        if let Some((_, _, bp, bt)) =
+            self.aquamorph_pt.iter().rev().find(|&&(aid, az, _, _)| aid == id && az == self.obj(id).zcc)
+        {
+            (p, t) = (*bp, *bt);
+        }
         if let Some((_, bp, bt)) = set {
             (p, t) = (bp, bt);
         }
@@ -5802,7 +8516,7 @@ impl Game {
         // what targeted it (`BoostTargetEffect`) still applies
         if o.phased_out {
             let creature = self.has_type(id, CardType::Creature);
-            for b in self.boosts.iter() {
+            for b in self.boosts.iter().chain(self.boosts_eoc.iter()) {
                 if b.target == id && b.zcc == o.zcc && (creature || b.noncreature_too) {
                     p += b.power;
                     t += b.toughness;
@@ -5812,9 +8526,14 @@ impl Game {
         }
         // +1/+1 counters change only a creature's power and toughness (a Vehicle's, while it's crewed)
         if self.has_type(id, CardType::Creature) {
-            let counters = o.counter("+1/+1") - o.counter("-1/-1") + 2 * o.counter("+2/+2");
-            p += counters + o.counter("+1/+0");
-            t += counters + o.counter("+0/+1") - o.counter("-0/-1");
+            let counters = o.counter("+1/+1") - o.counter("-1/-1") + 2 * o.counter("+2/+2") - 2 * o.counter("-2/-2");
+            p += counters + o.counter("+1/+0") + 2 * o.counter("+2/+0") + o.counter("+1/+2")
+                - o.counter("-1/-0")
+                - 2 * o.counter("-2/-1");
+            t += counters + o.counter("+0/+1") + 2 * o.counter("+0/+2") + 2 * o.counter("+1/+2")
+                - o.counter("-0/-1")
+                - 2 * o.counter("-0/-2")
+                - o.counter("-2/-1");
         }
         // hone counters: each Equipment's give the creature it equips +1/+0 apiece (`ApplyStatusEffect`, layer 7c)
         if self.has_type(id, CardType::Creature) {
@@ -5829,7 +8548,7 @@ impl Game {
             for a in &s.def.abilities {
                 if let AbilityDef::SimpleStaticAbility { effects, .. } = a {
                     for e in effects {
-                        let (dp, dt) = self.static_boost(e, *src, s.controller, id);
+                        let (dp, dt) = self.static_boost(e, *src, s.controller, id, t);
                         p += dp;
                         t += dt;
                     }
@@ -5842,7 +8561,7 @@ impl Game {
         // (`BoostTargetEffect` changes only a creature: a Vehicle's boost counts once it's crewed)
         let creature = self.has_type(id, CardType::Creature);
         let mut switched = false;
-        for b in self.boosts.iter() {
+        for b in self.boosts.iter().chain(self.boosts_eoc.iter()) {
             if b.target == id && b.zcc == o.zcc && (creature || b.noncreature_too) {
                 p += b.power;
                 t += b.toughness;
@@ -5880,6 +8599,12 @@ impl Game {
             EffectDef::SetBasePowerToughnessAttachedEffect { power, toughness } if self.attached(src) == Some(id) => {
                 Some((self.obj(src).attached_at, *power, *toughness))
             }
+            EffectDef::BurdenOfProofEffect
+                if self.attached(src) == Some(id)
+                    && !(self.obj(id).controller == you && self.has_subtype(id, "Detective")) =>
+            {
+                Some((self.obj(src).attached_at, 1, 1))
+            }
             // an Aura's "enchanted … is a 1/1 Frog": its base power and toughness in timestamp order with the others
             EffectDef::BecomesCreatureAttachedEffect { token, .. } if self.attached(src) == Some(id) => {
                 Some((self.obj(src).attached_at, token.power, token.toughness))
@@ -5905,7 +8630,7 @@ impl Game {
     }
 
     /// What a static ability's effect, from `src` controlled by `you`, adds to `id`'s power and toughness.
-    fn static_boost(&self, e: &EffectDef, src: ObjId, you: Seat, id: ObjId) -> (i32, i32) {
+    fn static_boost(&self, e: &EffectDef, src: ObjId, you: Seat, id: ObjId, cur_t: i32) -> (i32, i32) {
         match e {
             EffectDef::BoostControlledEffect { power, toughness, filter, exclude_source, .. }
                 if self.obj(id).controller == you
@@ -5929,7 +8654,7 @@ impl Game {
             // what the effect would add first: its condition (Drowsing Tyrannodon's "a creature with power 4 or
             // greater") only for one that adds something, as Java checks it only in that effect's layer
             EffectDef::ConditionalContinuousEffect { effect, condition } => {
-                let boost = self.static_boost(effect, src, you, id);
+                let boost = self.static_boost(effect, src, you, id, cur_t);
                 if boost != (0, 0) && self.condition_holds(Some(condition), you, src) {
                     boost
                 } else {
@@ -5941,7 +8666,40 @@ impl Game {
                 (self.value(power, you, src, 0), self.value(toughness, you, src, 0))
             }
             EffectDef::BoostEnchantedEffect { power, toughness } if self.attached(src) == Some(id) => {
-                (self.value(power, you, src, 0), self.value(toughness, you, src, 0))
+                let dp = self.value(power, you, src, 0);
+                let dt = if matches!(toughness, crate::card::Amount::Of(crate::card::Value::Snowblind { is_y: true })) {
+                    let x_val = -self.value(
+                        &crate::card::Amount::Of(crate::card::Value::Snowblind { is_y: false }),
+                        you,
+                        src,
+                        0,
+                    );
+                    -(x_val.min(cur_t - 1))
+                } else {
+                    self.value(toughness, you, src, 0)
+                };
+                (dp, dt)
+            }
+            EffectDef::BurdenOfProofEffect
+                if self.attached(src) == Some(id)
+                    && self.obj(id).controller == you
+                    && self.has_subtype(id, "Detective") =>
+            {
+                (2, 2)
+            }
+            EffectDef::CagedSunBoostEffect
+                if self.obj(id).controller == you
+                    && self.has_type(id, CardType::Creature)
+                    && self.obj(src).chosen_color.is_some_and(|c| self.colors(id).contains(&c)) =>
+            {
+                (1, 1)
+            }
+            EffectDef::MoraugAttackBoostEffect
+                if self.obj(id).controller == you && self.has_type(id, CardType::Creature) =>
+            {
+                let z = self.obj(id).zcc;
+                let cnt = self.watch.creature_attack_count.iter().filter(|&&(c, cz)| c == id && cz == z).count() as i32;
+                (cnt, 0)
             }
             _ => (0, 0),
         }
@@ -5973,10 +8731,51 @@ impl Game {
     /// Resolves stack-only rule placeholders (`ThatPlayerControlsTargetAdjuster` and `{attached}` for
     /// `GainAbilityWithAttachmentEffect`).
     pub fn stack_rule(&self, item: &StackItem, rule: &str) -> String {
+        // `TargetsCountAdjuster` on `CycleTriggeredAbility(DestroyTargetEffect)`: when count <= 0 Java clears the
+        // target so `DestroyTargetEffect.getText` falls back to "that creature"; when count > 0 it appends the count
+        if let Some(AbilityDef::TriggeredAbility { on: Trigger::Cycled, effects, targets, .. }) =
+            item.ability.and_then(|(i, _)| self.item_def(item).abilities.get(i))
+        {
+            if let (
+                [EffectDef::DestroyTargetEffect],
+                [crate::card::TargetDef::TargetPermanent { min: 0, count: Some(a), .. }],
+            ) = (effects.as_slice(), targets.as_slice())
+            {
+                let n = self.value(a, item.controller, item.card, item.x);
+                if n <= 0 {
+                    return "When you cycle this card, destroy that creature.".to_string();
+                }
+                return format!("{} (up to {n} targets).", rule.trim_end_matches('.'));
+            }
+            if let ([EffectDef::DestroyTargetEffect], [crate::card::TargetDef::TargetPermanent { filter, .. }]) =
+                (effects.as_slice(), targets.as_slice())
+            {
+                if let Some(crate::card::Pred::ManaValueX { cmp, ability: true, .. }) =
+                    filter.0.iter().find(|p| matches!(p, crate::card::Pred::ManaValueX { ability: true, .. }))
+                {
+                    let op = match cmp {
+                        crate::card::Cmp::EqualTo => "==",
+                        crate::card::Cmp::OrLess => "<=",
+                        crate::card::Cmp::OrGreater => ">=",
+                        crate::card::Cmp::FewerThan => "<",
+                        crate::card::Cmp::MoreThan => ">",
+                    };
+                    return format!("{} (Mana Value {op} {}).", rule.trim_end_matches('.'), item.x);
+                }
+            }
+        }
         let rule = self.that_player_rule(item, rule);
+        let rule = if self.has_type(item.card, CardType::Creature) {
+            rule.replace(
+                "sacrifice {this} unless it attacked this turn",
+                "sacrifice this creature unless it attacked this turn",
+            )
+        } else {
+            rule
+        };
         if let Some((att, _)) = item.attached_source {
             if rule.contains("{attached}") {
-                return rule.replace("{attached}", self.obj(att).name());
+                return rule.replace("{attached}", &self.name(att));
             }
         }
         rule
@@ -5994,10 +8793,21 @@ impl Game {
         }) = ability
         {
             let them = (item.controller + 1) % self.seats();
+            if that_player_name.is_none() && rule.contains("tap target land that player controls") {
+                let named = format!("tap target land (controlled by {})", crate::log::player(them));
+                return rule.replacen("tap target land that player controls", &named, 1);
+            }
             let name = that_player_name.as_deref().unwrap_or("that player controls");
             let how = if *that_player_owned { "owned" } else { "controlled" };
             let named = format!("{name} ({how} by {})", crate::log::player(them));
             return rule.replacen(name, &named, 1);
+        }
+        if let Some(AbilityDef::TriggeredAbility { targets, .. }) = ability {
+            if targets.iter().any(|t| matches!(t, crate::card::TargetDef::TargetDefendingChoicePermanent { .. }))
+                && rule.contains("target creature of defending player's choice")
+            {
+                return rule.replacen("target creature of defending player's choice", "target creature", 1);
+            }
         }
         rule.to_string()
     }
@@ -6041,6 +8851,7 @@ impl Game {
     /// leaves the battlefield is gone (it goes to no zone's list).
     pub fn move_to(&mut self, id: ObjId, zone: Zone) {
         let from = self.obj(id).zone;
+        self.obj_mut(id).countered_spell_lki = None;
         let attachments: Vec<(ObjId, u32)> = if from == Zone::Battlefield && zone != Zone::Battlefield {
             self.attachments(id).map(|a| (a, self.obj(a).zcc)).collect()
         } else {
@@ -6060,13 +8871,37 @@ impl Game {
         // player chooses which applies)
         let flashed_to_graveyard = from == Zone::Stack && self.obj(id).flashback && zone == Zone::Graveyard;
         let zone = if from == Zone::Stack && self.obj(id).flashback { Zone::Exile } else { zone };
-        // unearth: exiled instead, wherever it was going
-        let zone = if from == Zone::Battlefield && self.obj(id).unearthed { Zone::Exile } else { zone };
+        // unearth / The Eighth Doctor: exiled instead, wherever it was going
+        let zone = if from == Zone::Battlefield && (self.obj(id).unearthed || self.obj(id).eighth_doctor_played) {
+            Zone::Exile
+        } else {
+            zone
+        };
         // madness (`MadnessReplacementEffect`): a card with madness going from a hand to a graveyard is exiled
         // instead, and its trigger fires (`MADNESS_CARD_EXILED`)
-        let madness = from == Zone::Hand
+        let own_madness = from == Zone::Hand
             && zone == Zone::Graveyard
             && self.obj(id).def.abilities.iter().any(|a| matches!(a, AbilityDef::MadnessAbility { .. }));
+        let granted_madness = !own_madness
+            && from == Zone::Hand
+            && zone == Zone::Graveyard
+            && !self.obj(id).def.cost.unpayable
+            && self.battlefield.iter().any(|src| {
+                let s = self.obj(*src);
+                s.controller == self.obj(id).owner
+                    && s.def.abilities.iter().any(|a| {
+                        matches!(
+                            a,
+                            AbilityDef::SimpleStaticAbility { effects, .. }
+                                if effects.iter().any(|e| matches!(
+                                    e,
+                                    EffectDef::GrantMadnessInHandEffect { filter }
+                                        if self.filter_matches(filter, s.controller, Some(*src), id)
+                                ))
+                        )
+                    })
+            });
+        let madness = own_madness || granted_madness;
         let zone = if madness { Zone::Exile } else { zone };
         // a disturb card's back face's "if this would be put into a graveyard from anywhere, exile it instead": the
         // back face's, on the battlefield or the stack; Java's card in a hand or library has both faces' abilities,
@@ -6092,7 +8927,18 @@ impl Game {
                 .abilities
                 .iter()
                 .any(|a| matches!(a, AbilityDef::PutIntoGraveShuffleIntoLibraryAbility { .. }));
-        let zone = if shuffle_to_lib { Zone::Library } else { zone };
+        let pulmonic_to_top = !shuffle_to_lib
+            && zone == Zone::Graveyard
+            && from == Zone::Battlefield
+            && !self.obj(id).token
+            && self.abilities_lost_at(id).is_none()
+            && self
+                .obj(id)
+                .def
+                .abilities
+                .iter()
+                .any(|a| matches!(a, AbilityDef::PutIntoGraveToTopLibraryAbility { .. }));
+        let zone = if shuffle_to_lib || pulmonic_to_top { Zone::Library } else { zone };
         // a spell's copy its own effect exiles (`ExileSpellEffect` moves the copy's card): it's in exile until the
         // next state check (704.5e), where a copy countered or moved any other way just leaves the stack
         let copy_exiled = from == Zone::Stack && zone == Zone::Exile && self.obj(id).flashback && self.obj(id).token;
@@ -6196,7 +9042,10 @@ impl Game {
                 ..crate::rules::cards::Event::new(crate::rules::cards::EventType::ZoneChange, player)
             };
             let others = if zone == Zone::Graveyard { rest_in_peace } else { 0 };
-            crate::rules::cards::replace_event(self, &mut ev, others);
+            let replaced = crate::rules::cards::replace_event(self, &mut ev, others);
+            if replaced && ev.to == Some(from) {
+                return;
+            }
             ev.to.unwrap_or(zone)
         } else {
             zone
@@ -6270,7 +9119,7 @@ impl Game {
             && zone == Zone::Graveyard
             && self.has_type(id, CardType::Creature)
             && !self.damaged_by_source.is_empty()
-            && self.battlefield.iter().any(|src| {
+            && (self.battlefield.iter().any(|src| {
                 self.damaged_by_source.iter().any(|(s, c, cz)| *s == *src && *c == id && *cz == self.obj(id).zcc)
                     && self.obj(*src).def.abilities.iter().any(|a| match a {
                         AbilityDef::SimpleStaticAbility { effects, .. } => {
@@ -6278,7 +9127,10 @@ impl Game {
                         }
                         _ => false,
                     })
-            });
+            }) || self.eot_effects.iter().any(|(e, _, src)| {
+                matches!(e, EffectDef::ExileDealtDamageBySourceThisTurnEffect)
+                    && self.damaged_by_source.iter().any(|(s, c, cz)| *s == *src && *c == id && *cz == self.obj(id).zcc)
+            }));
         let zone = if from == Zone::Battlefield
             && zone == Zone::Graveyard
             && (etching
@@ -6315,8 +9167,58 @@ impl Game {
                 subtypes: o.def.subtypes.iter().filter(|t| self.has_subtype(id, t)).cloned().collect(),
                 died: zone == Zone::Graveyard,
                 counters: o.counters.iter().filter(|(_, n)| *n > 0).map(|(c, n)| (c.clone(), *n)).collect(),
+                attacking: o.attacking.is_some(),
+                toughness: self.power_toughness(id).1,
             };
             self.watch.left_battlefield.push(left);
+            if !self.delayed_leaves_sac.is_empty() {
+                let zcc = self.obj(id).zcc;
+                let mut fired_sacs = Vec::new();
+                self.delayed_leaves_sac.retain(|&(w, wz, wolf, wolf_z, ctrl, eot)| {
+                    if w == id && wz == zcc {
+                        fired_sacs.push((wolf, wolf_z, ctrl, eot));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (wolf, wolf_z, ctrl, eot) in fired_sacs {
+                    let (rule, src_id, src_zcc) = if eot {
+                        ("When that creature leaves the battlefield this turn, sacrifice it.".into(), wolf, wolf_z)
+                    } else {
+                        (
+                            "When {this} leaves the battlefield, that creature's controller sacrifices it.".into(),
+                            id,
+                            zcc,
+                        )
+                    };
+                    let delayed = Delayed {
+                        rule,
+                        sacrifice: vec![(wolf, wolf_z)],
+                        warp_exile: Vec::new(),
+                        effects: Vec::new(),
+                        source_zcc: src_zcc,
+                        fixed: Vec::new(),
+                        return_tapped: Vec::new(),
+                        targets: Vec::new(),
+                        condition: None,
+                    };
+                    self.pending.push(StackItem { delayed: Some(Arc::new(delayed)), ..StackItem::spell(src_id, ctrl) });
+                }
+            }
+            if let Some((to, to_zcc)) = self.obj(id).attached_to {
+                if self.obj(to).zone == Zone::Battlefield
+                    && self.obj(to).zcc == to_zcc
+                    && self.abilities_lost_at(id).is_none()
+                {
+                    let fired = self.triggers([id], |_, _, _, t| matches!(t, Trigger::Unattached));
+                    for mut t in fired {
+                        t.targets = vec![vec![Target::Obj(to)]];
+                        t.target_zcc = vec![vec![to_zcc]];
+                        self.pending.push(t);
+                    }
+                }
+            }
         }
         if from == Zone::Battlefield && zone == Zone::Graveyard {
             let seen = (
@@ -6327,6 +9229,19 @@ impl Game {
             );
             self.watch.dies.push(seen);
         }
+        if from == Zone::Battlefield && zone == Zone::Graveyard && self.obj(id).counter("oil") > 0 {
+            self.watch.oil_died.push(died_controller);
+        }
+        let lki_power = if from == Zone::Battlefield { self.power_toughness(id).0 } else { 0 };
+        let lki_mv = self.obj(id).def.mana_value() as i32;
+        if from == Zone::Graveyard && zone != Zone::Graveyard && self.has_type(id, CardType::Creature) {
+            let owner = self.obj(id).owner;
+            self.watch.creature_left_gy.push(owner);
+        }
+        if from == Zone::Library && zone == Zone::Graveyard {
+            let zcc = self.obj(id).zcc + 1;
+            self.watch.library_to_gy_cards.push((id, zcc));
+        }
         if from == Zone::Battlefield && zone == Zone::Graveyard && self.has_type(id, CardType::Creature) {
             self.creature_died = true;
             self.creatures_died += 1;
@@ -6335,16 +9250,78 @@ impl Game {
         if from == Zone::Battlefield && zone == Zone::Graveyard && self.has_subtype(id, "Zubera") {
             self.watch.zuberas_died += 1;
         }
+        if from != zone {
+            let zname = |z: Zone| match z {
+                Zone::Battlefield => "BATTLEFIELD",
+                Zone::Graveyard => "GRAVEYARD",
+                Zone::Hand => "HAND",
+                Zone::Exile => "EXILED",
+                Zone::Library => "LIBRARY",
+                Zone::Stack => "STACK",
+                Zone::Command => "COMMAND",
+                Zone::Outside => "OUTSIDE",
+            };
+            let fnm = zname(from);
+            let tnm = zname(zone);
+            let fired = self.triggers([id], |_, _, _, t| match t {
+                Trigger::SourceZoneChange { from: f, to: tz } => (f == "ALL" || f == fnm) && (tz == "ALL" || tz == tnm),
+                _ => false,
+            });
+            self.pending.extend(fired);
+        }
+        if zone == Zone::Library && from != Zone::Library && !self.obj(id).token {
+            let owner = self.obj(id).owner;
+            let sources = self.trigger_sources();
+            let fired = self.triggers(sources, |g, src, you, t| match t {
+                Trigger::PutIntoLibrary { filter, who } => {
+                    (who.is_empty() || Game::whose(who, you, owner)) && g.filter_matches(filter, you, Some(src), id)
+                }
+                _ => false,
+            });
+            self.pending.extend(fired);
+        }
         if zone == Zone::Exile {
+            if from == Zone::Hand || from == Zone::Battlefield {
+                let owner = self.obj(id).owner;
+                let res_ctrl = self.resolving_item.as_ref().map(|i| i.controller);
+                let hb_sources = self.trigger_sources();
+                let hb_fired = self.triggers(hb_sources, |_, _, you, t| {
+                    matches!(t, Trigger::HeroOfBretagardExiled)
+                        && ((from == Zone::Hand && owner == you)
+                            || (from == Zone::Battlefield && res_ctrl == Some(you)))
+                });
+                for mut t in hb_fired {
+                    t.x = 1;
+                    self.pending.push(t);
+                }
+                let rn_sources = self.trigger_sources();
+                let rn_fired = self.triggers(rn_sources, |_, _, you, t| {
+                    matches!(t, Trigger::RanarExiled)
+                        && ((from == Zone::Hand && owner == you)
+                            || (from == Zone::Battlefield && res_ctrl == Some(you)))
+                });
+                self.pending.extend(rn_fired);
+            }
             self.watch.exiled += 1;
         }
         // "whenever a card is put into a graveyard from anywhere" (`ZONE_CHANGE` to a graveyard): its source on the
         // battlefield now, or a delayed trigger's holder ("… this turn": Duskmantle Guildmage), a card (not a token)
         // of the filter whose owner is `who`
         let into_graveyard = |g: &Game, src: ObjId, you: Seat, t: &Trigger| match t {
-            Trigger::PutIntoGraveyardAll { filter, who } => {
+            Trigger::PutIntoGraveyardAll { filter, who, include_tokens } => {
                 src != id
                     && (g.obj(src).zone == Zone::Battlefield || g.delayed_holders().any(|h| h == src))
+                    && (!g.obj(id).token || *include_tokens)
+                    && Game::whose(who, you, g.obj(id).owner)
+                    && g.filter_matches(filter, you, Some(src), id)
+            }
+            _ => false,
+        };
+        let into_graveyard_zone = |g: &Game, src: ObjId, you: Seat, t: &Trigger| match t {
+            Trigger::PutIntoGraveyardAllInZone { filter, who, zone } => {
+                src != id
+                    && ((zone == "graveyard" && g.obj(src).zone == Zone::Graveyard)
+                        || (zone == "exile" && g.obj(src).zone == Zone::Exile))
                     && !g.obj(id).token
                     && Game::whose(who, you, g.obj(id).owner)
                     && g.filter_matches(filter, you, Some(src), id)
@@ -6365,10 +9342,17 @@ impl Game {
                 | Trigger::EntersOrDies
                 | Trigger::OpponentCastsOnYourTurnOrDies
                 | Trigger::EntersOrLeaves
-                | Trigger::LeavesBattlefield => src == id,
+                | Trigger::LeavesBattlefield
+                | Trigger::LeavesOrUntapsSource
+                | Trigger::EndStepOrSourceLeaves => src == id,
                 Trigger::DiesOwner => src == id && g.obj(id).owner == you,
                 Trigger::ModularDies => src == id && g.obj(id).counter("+1/+1") > 0,
                 Trigger::DiesIfCreature => src == id && g.has_type(id, CardType::Creature),
+                Trigger::OpponentCausesYourLandToDie => {
+                    g.has_type(id, CardType::Land)
+                        && g.obj(id).owner == you
+                        && g.resolving_item.as_ref().is_some_and(|i| i.controller != you)
+                }
                 // the source counts too unless it says "another", but it must match like the others
                 // (Bishop of Wings, a Human, isn't "an Angel you control")
                 Trigger::DiesAll {
@@ -6383,9 +9367,26 @@ impl Game {
                         || (src != id || *include_self) && g.filter_matches(filter, you, Some(src), id))
                         && (!*only_to_controller_graveyard || g.obj(id).owner == you)
                 }
+                Trigger::ArtifactDiesToGyWithMv => died_controller == you && g.has_type(id, CardType::Artifact),
+                Trigger::CreatureWithP1P1CountersDiesOrCommandZone => {
+                    died_controller == you && g.has_type(id, CardType::Creature) && g.obj(id).counter("+1/+1") > 0
+                }
+                Trigger::ArtifactDiesNotSacrificed => {
+                    died_controller == you
+                        && g.has_type(id, CardType::Artifact)
+                        && !g.watch.sacrificed_objs.iter().any(|&(_, sid, _)| sid == id)
+                }
                 Trigger::PeltCollector => src != id && died_controller == you,
                 Trigger::SyrKonrad => src != id && g.has_type(id, CardType::Creature),
-                Trigger::DiesAttached { .. } => g.obj(src).attached_to.is_some_and(|(a, _)| a == id),
+                Trigger::DiesAttached { .. } | Trigger::DiesAttachedNecroticPlague => {
+                    g.obj(src).attached_to.is_some_and(|(a, _)| a == id)
+                }
+                Trigger::DealtDamageAttachedAndDied { filter, .. } => {
+                    g.filter_matches(filter, you, Some(src), id)
+                        && g.obj(src).attached_to.or(g.obj(src).lki_attached_to).is_some_and(|(a, _)| {
+                            g.damaged_by_source.iter().any(|(s, c, cz)| *s == a && *c == id && *cz == g.obj(id).zcc)
+                        })
+                }
                 Trigger::LeavesAll { filter, to_hand: false } => g.filter_matches(filter, you, Some(src), id),
                 Trigger::PutIntoGraveyardAll { .. } => into_graveyard(g, src, you, t),
                 _ => false,
@@ -6418,8 +9419,12 @@ impl Game {
                 };
                 if is_dies_all {
                     t.died = Some((id, died_controller));
+                    t.died_counters = self.obj(id).counters.iter().map(|(_, n)| *n).sum();
                 }
-                if matches!(self.trigger_of(t), Some(Trigger::ModularDies)) {
+                if matches!(
+                    self.trigger_of(t),
+                    Some(Trigger::ModularDies | Trigger::CreatureWithP1P1CountersDiesOrCommandZone)
+                ) {
                     t.x = self.obj(id).counter("+1/+1");
                 }
             }
@@ -6461,6 +9466,12 @@ impl Game {
                 };
                 fired.push(StackItem { delayed: Some(Arc::new(delayed)), ..StackItem::spell(id, died_controller) });
             }
+            let grave_exile: Vec<ObjId> = (0..self.seats())
+                .flat_map(|p| self.player(p).graveyard.iter().copied())
+                .chain(self.exile.iter().copied())
+                .filter(|o| *o != id)
+                .collect();
+            fired.extend(self.triggers(grave_exile, |g, src, you, t| into_graveyard_zone(g, src, you, t)));
             fired
         } else if from == Zone::Battlefield && zone != Zone::Battlefield {
             let mut sources: Vec<ObjId> =
@@ -6469,9 +9480,21 @@ impl Game {
             sources.extend(self.delayed_holders());
             self.trigger_cause = Some(TriggerCause::Left(id));
             let fired = self.triggers(sources, |g, src, you, t| match t {
-                Trigger::LeavesBattlefield | Trigger::EntersOrLeaves => src == id,
+                Trigger::LeavesBattlefield
+                | Trigger::LeavesOrUntapsSource
+                | Trigger::EntersOrLeaves
+                | Trigger::EndStepOrSourceLeaves => src == id,
                 Trigger::LeavesAll { filter, to_hand } => {
                     (!*to_hand || zone == Zone::Hand) && g.filter_matches(filter, you, Some(src), id)
+                }
+                Trigger::ExiledFromBattlefield { filter } => {
+                    zone == Zone::Exile && g.filter_matches(filter, you, Some(src), id)
+                }
+                Trigger::CreatureWithP1P1CountersDiesOrCommandZone => {
+                    zone == Zone::Command
+                        && g.obj(id).controller == you
+                        && g.has_type(id, CardType::Creature)
+                        && g.obj(id).counter("+1/+1") > 0
                 }
                 _ => false,
             });
@@ -6479,13 +9502,20 @@ impl Game {
             fired
         } else if zone == Zone::Graveyard && from != Zone::Graveyard {
             let sources: Vec<ObjId> = self.battlefield.iter().copied().chain(self.delayed_holders()).collect();
-            self.triggers(sources, |g, src, you, t| {
+            let mut fired = self.triggers(sources, |g, src, you, t| {
                 into_graveyard(g, src, you, t)
                     || matches!(t, Trigger::SyrKonrad) && !g.obj(id).token && g.has_type(id, CardType::Creature)
-            })
+            });
+            let grave_exile: Vec<ObjId> = (0..self.seats())
+                .flat_map(|p| self.player(p).graveyard.iter().copied())
+                .chain(self.exile.iter().copied())
+                .filter(|o| *o != id)
+                .collect();
+            fired.extend(self.triggers(grave_exile, |g, src, you, t| into_graveyard_zone(g, src, you, t)));
+            fired
         } else if from == Zone::Graveyard && zone != Zone::Graveyard {
             let sources: Vec<ObjId> = self.battlefield.iter().copied().collect();
-            self.triggers(sources, |g, src, you, t| match t {
+            let mut fired = self.triggers(sources, |g, src, you, t| match t {
                 Trigger::SyrKonrad => g.obj(id).owner == you && g.has_type(id, CardType::Creature),
                 Trigger::CardLeavesYourGraveyard { filter, your_turn } => {
                     g.obj(id).owner == you
@@ -6493,21 +9523,97 @@ impl Game {
                         && g.filter_matches(filter, you, Some(src), id)
                 }
                 _ => false,
-            })
+            });
+            let grave_sources: Vec<ObjId> =
+                (0..self.seats()).flat_map(|p| self.player(p).graveyard.iter().copied()).filter(|o| *o != id).collect();
+            fired.extend(self.triggers(grave_sources, |g, src, you, t| match t {
+                Trigger::CardLeavesOpponentGraveyard { filter } => {
+                    g.obj(src).zone == Zone::Graveyard
+                        && g.obj(id).owner != you
+                        && g.filter_matches(filter, you, Some(src), id)
+                }
+                _ => false,
+            }));
+            fired
         } else {
             Vec::new()
         };
         let p1p1 = self.obj(id).counters.iter().find(|(c, _)| c == "+1/+1").map_or(0, |c| c.1);
         let (power, toughness) = self.power_toughness(id);
         let mut dies = dies;
+        if from == Zone::Battlefield && zone != Zone::Battlefield {
+            let leaving_ctrl = self.obj(id).controller;
+            let leaving_zcc = self.obj(id).zcc;
+            let attached_auras: Vec<ObjId> = self
+                .battlefield
+                .iter()
+                .copied()
+                .filter(|&a| !self.obj(a).phased_out && self.obj(a).attached_to == Some((id, leaving_zcc)))
+                .collect();
+            if !attached_auras.is_empty() {
+                let tp_fired = self
+                    .triggers(attached_auras, |_, _, _, t| matches!(t, Trigger::EnchantedLeavesReturnFromGraveyard));
+                for mut t in tp_fired {
+                    t.targets = vec![vec![Target::Player(leaving_ctrl)]];
+                    t.target_zcc = vec![vec![0]];
+                    dies.push(t);
+                }
+            }
+            let dagger_hits: Vec<(ObjId, u32, Seat)> = self
+                .acidic_dagger_leave
+                .iter()
+                .filter(|(tgt, tz, src, sz)| {
+                    *tgt == id
+                        && *tz == leaving_zcc
+                        && self.obj(*src).zone == Zone::Battlefield
+                        && self.obj(*src).zcc == *sz
+                })
+                .map(|&(_, _, src, sz)| (src, sz, self.obj(src).controller))
+                .collect();
+            for (src, sz, ctrl) in dagger_hits {
+                let delayed = Delayed {
+                    rule: "Sacrifice Acidic Dagger.".into(),
+                    sacrifice: Vec::new(),
+                    warp_exile: Vec::new(),
+                    effects: vec![EffectDef::SacrificeSourceEffect],
+                    source_zcc: sz,
+                    fixed: Vec::new(),
+                    return_tapped: Vec::new(),
+                    targets: Vec::new(),
+                    condition: None,
+                };
+                dies.push(StackItem { delayed: Some(Arc::new(delayed)), ..StackItem::spell(src, ctrl) });
+            }
+        }
         for t in dies.iter_mut() {
+            if matches!(self.trigger_of(t), Some(Trigger::CreatureWithP1P1CountersDiesOrCommandZone)) {
+                t.x = p1p1;
+            }
             // "whenever a creature dies, … that card": a fixed target pointer at the card in the graveyard
             // (`DiesCreatureTriggeredAbility`'s setTargetPointer)
             // (the card it becomes in the graveyard: the move comes after its triggers are found); `PLAYER`: at
             // its controller
             if from == Zone::Battlefield
                 && zone == Zone::Graveyard
-                && matches!(self.trigger_of(t), Some(Trigger::DiesAll { .. }))
+                && matches!(self.trigger_of(t), Some(Trigger::DealtDamageAttachedAndDied { .. }))
+            {
+                if matches!(self.trigger_of(t), Some(Trigger::DealtDamageAttachedAndDied { target_creature: true, .. }))
+                {
+                    if let Some((att, az)) = self.obj(t.card).attached_to.or(self.obj(t.card).lki_attached_to) {
+                        t.targets = vec![vec![Target::Obj(att)]];
+                        t.target_zcc = vec![vec![az]];
+                    }
+                } else if matches!(
+                    t.ability.and_then(|(i, _)| self.item_def(t).abilities.get(i)),
+                    Some(crate::card::AbilityDef::TriggeredAbility { set_target_pointer: true, .. })
+                ) {
+                    t.targets = vec![vec![Target::Obj(id)]];
+                    t.target_zcc = vec![vec![self.obj(id).zcc + 1]];
+                }
+            }
+            if from == Zone::Battlefield
+                && zone == Zone::Graveyard
+                && matches!(self.trigger_of(t), Some(Trigger::DiesAll { .. } | Trigger::OpponentCausesYourLandToDie))
             {
                 match t.ability.and_then(|(i, _)| self.item_def(t).abilities.get(i)) {
                     Some(crate::card::AbilityDef::TriggeredAbility { set_target_pointer: true, .. }) => {
@@ -6523,14 +9629,22 @@ impl Game {
             }
             if zone == Zone::Graveyard
                 && from != Zone::Graveyard
-                && matches!(self.trigger_of(t), Some(Trigger::PutIntoGraveyardAll { .. }))
                 && matches!(
-                    t.ability.and_then(|(i, _)| self.item_def(t).abilities.get(i)),
-                    Some(crate::card::AbilityDef::TriggeredAbility { set_target_pointer: true, .. })
+                    self.trigger_of(t),
+                    Some(Trigger::PutIntoGraveyardAll { .. } | Trigger::PutIntoGraveyardAllInZone { .. })
                 )
             {
-                t.targets = vec![vec![Target::Obj(id)]];
-                t.target_zcc = vec![vec![self.obj(id).zcc + 1]];
+                match t.ability.and_then(|(i, _)| self.item_def(t).abilities.get(i)) {
+                    Some(crate::card::AbilityDef::TriggeredAbility { set_target_pointer: true, .. }) => {
+                        t.targets = vec![vec![Target::Obj(id)]];
+                        t.target_zcc = vec![vec![self.obj(id).zcc + 1]];
+                    }
+                    Some(crate::card::AbilityDef::TriggeredAbility { set_target_pointer_player: true, .. }) => {
+                        t.targets = vec![vec![Target::Player(self.obj(id).owner)]];
+                        t.target_zcc = vec![vec![0]];
+                    }
+                    _ => {}
+                }
             }
             if matches!(self.trigger_of(t), Some(Trigger::LeavesAll { .. })) {
                 t.x = p1p1;
@@ -6557,17 +9671,34 @@ impl Game {
             }
         }
         // "when that creature dies this turn" (delayed triggers are checked before the others, in the order made)
+        if from == Zone::Battlefield && zone != Zone::Graveyard && !self.when_dies.is_empty() {
+            let zcc = self.obj(id).zcc;
+            self.when_dies.retain(|w| !(w.0 == id && w.1 == zcc));
+        }
         if from == Zone::Battlefield && zone == Zone::Graveyard && !self.when_dies.is_empty() {
             let (zcc, turn) = (self.obj(id).zcc, self.turn);
-            self.when_dies.retain(|w| w.2 == turn);
+            self.when_dies.retain(|w| w.2 == 0 || w.2 == turn);
             let (now, rest): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut self.when_dies).into_iter().partition(|w| w.0 == id && w.1 == zcc);
             self.when_dies = rest;
             // ("under your control": `onlyControlled` leaves out one that died under another player's control)
+            let died_owner = self.obj(id).owner;
             let now: Vec<_> = now
                 .into_iter()
                 .filter(|w| {
-                    died_controller == w.4.controller || !self.when_dies_controlled.contains(&(w.4.card, w.0, w.1))
+                    let counter_ok = self
+                        .when_dies_counter
+                        .iter()
+                        .filter(|(s, o, z, _)| *s == w.4.card && *o == w.0 && *z == w.1)
+                        .all(|(_, _, _, c)| self.obj(id).counter(c) > 0);
+                    counter_ok
+                        && (died_controller == w.4.controller
+                            || !self.when_dies_controlled.contains(&(w.4.card, w.0, w.1)))
+                        && (died_owner == w.4.controller || !self.when_dies_owned.contains(&(w.4.card, w.0, w.1)))
+                        && w.4
+                            .delayed
+                            .as_ref()
+                            .is_none_or(|d| self.condition_holds(d.condition.as_ref(), w.4.controller, w.4.card))
                 })
                 .collect();
             for (k, (_, _, _, to_player, mut item)) in now.into_iter().enumerate() {
@@ -6592,6 +9723,26 @@ impl Game {
         // dying haunted creature triggers any exiled card haunting it
         if from == Zone::Battlefield && zone == Zone::Graveyard {
             let zcc = self.obj(id).zcc;
+            if self.obj(id).serra_paragon_played {
+                let ctrl = self.obj(id).controller;
+                let delayed = Delayed {
+                    rule: "When this permanent is put into a graveyard from the battlefield, exile it and you gain 2 \
+                           life."
+                        .into(),
+                    sacrifice: Vec::new(),
+                    warp_exile: Vec::new(),
+                    effects: vec![
+                        EffectDef::ExileTargetEffect,
+                        EffectDef::GainLifeEffect { amount: crate::card::Amount::Fixed(2) },
+                    ],
+                    source_zcc: zcc,
+                    fixed: vec![(id, zcc + 1)],
+                    return_tapped: Vec::new(),
+                    targets: Vec::new(),
+                    condition: None,
+                };
+                dies.insert(0, StackItem { delayed: Some(Arc::new(delayed)), ..StackItem::spell(id, ctrl) });
+            }
             if self.obj(id).def.abilities.iter().any(|a| matches!(a, AbilityDef::HauntAbility { creature: true, .. })) {
                 let owner = self.obj(id).owner;
                 let delayed = Delayed {
@@ -6663,6 +9814,18 @@ impl Game {
             self.exiled_until_leaves = kept;
             let controller = self.obj(id).controller;
             self.returning.extend(back.into_iter().map(|(_, _, c)| (controller, c)));
+            let (back_hand, kept_hand): (Vec<_>, Vec<_>) =
+                self.exiled_until_leaves_hand.iter().copied().partition(|(s, z, _)| *s == id && *z == zcc);
+            self.exiled_until_leaves_hand = kept_hand;
+            for (_, _, c) in back_hand {
+                if self.obj(c).zone == Zone::Exile {
+                    self.move_to(c, Zone::Hand);
+                }
+            }
+        }
+        if from == Zone::Library && zone == Zone::Graveyard {
+            let new_zcc = self.obj(id).zcc;
+            self.library_to_gy_this_turn.push((id, new_zcc));
         }
         if from == Zone::Battlefield && zone != Zone::Battlefield {
             let c = self.obj(id).controller;
@@ -6763,6 +9926,8 @@ impl Game {
             o.solved = false;
             o.exile_instead_of_dying = false;
             o.unearthed = false;
+            o.serra_paragon_played = false;
+            o.eighth_doctor_played = false;
             o.may_play = None;
             o.may_play_end_step = false;
             o.may_play_while = None;
@@ -6772,7 +9937,10 @@ impl Game {
             o.exiled_face_down = false;
             o.cast_only = false;
             o.chosen_name = None;
+            o.chosen_color = None;
+            o.secret_opponent = None;
             o.info.clear();
+            o.last_exiled_with = if from == Zone::Exile { o.exiled_with } else { None };
             o.exiled_with = None;
             o.transformed_in_place = false;
             o.flipped = false;
@@ -6821,15 +9989,41 @@ impl Game {
                 }
             }
         }
+        let eoc_def = if zone != Zone::Battlefield {
+            let pos = self.eoc_defs.iter().position(|(x, _)| *x == id);
+            pos.map(|pos| self.eoc_defs.remove(pos).1)
+        } else {
+            None
+        };
         {
+            let keep_counters = !matches!(zone, Zone::Hand | Zone::Library)
+                && self.obj(id).def.abilities.iter().any(|a| {
+                    matches!(a, AbilityDef::SimpleStaticAbility { effects, .. }
+                        if effects.iter().any(|e| matches!(e, EffectDef::SkullbriarEffect)))
+                });
             let o = self.obj_mut(id);
+            if zone == Zone::Battlefield && from != Zone::Battlefield && !keep_counters {
+                o.counters.clear();
+            }
             if zone != Zone::Battlefield {
                 o.tapped = false;
                 o.damage = 0;
-                if from == Zone::Battlefield {
-                    o.lki_counters = std::mem::take(&mut o.counters);
+                o.transform_count = 0;
+                o.devoured = 0;
+                o.devoured_subtypes.clear();
+                o.played_as_land = false;
+                if !(from == Zone::Stack && zone == Zone::Battlefield) && zone != Zone::Stack {
+                    o.emerged_toughness = None;
                 }
-                o.counters.clear();
+                if from != Zone::Stack {
+                    o.convoked.clear();
+                }
+                if from == Zone::Battlefield {
+                    o.lki_counters = if keep_counters { o.counters.clone() } else { std::mem::take(&mut o.counters) };
+                }
+                if !keep_counters {
+                    o.counters.clear();
+                }
                 o.attacking = None;
                 o.attacking_pw = None;
                 o.banded_cards.clear();
@@ -6855,6 +10049,7 @@ impl Game {
                 if let Some(def) = o.becomes_base.take() {
                     o.def = def;
                 }
+                o.licid_aura = None;
                 // a mutated permanent's own card (its merged cards follow it below); what made it a creature applied
                 // over the merged permanent
                 if let Some(def) = o.merge_base.take() {
@@ -6863,6 +10058,9 @@ impl Game {
                 o.becomes_auras.clear();
                 o.becomes_over_eot = false;
                 if let Some(def) = o.until_end_of_turn_def.take() {
+                    o.def = def;
+                }
+                if let Some(def) = eoc_def {
                     o.def = def;
                 }
                 o.lost_all = 0;
@@ -6921,6 +10119,12 @@ impl Game {
                 ..GameEvent::new(EventKind::Zone)
             });
         }
+        if zone == Zone::Exile && !self.obj(id).exiled_face_down {
+            let mv = self.obj(id).def.mana_value() as i32;
+            if mv > self.watch.max_exiled_mv_this_turn {
+                self.watch.max_exiled_mv_this_turn = mv;
+            }
+        }
         if from == Zone::Graveyard && zone != Zone::Graveyard {
             self.left_graveyard.push(id);
             self.watch.left_graveyard.push(owner);
@@ -6933,14 +10137,47 @@ impl Game {
             self.watch.library_to_graveyard.push(owner);
         }
         if madness && self.obj(id).zone == Zone::Exile {
-            let fired = self.triggers([id], |_, src, _, t| src == id && matches!(t, Trigger::MadnessExiled));
-            self.pending.extend(fired);
+            if own_madness {
+                let fired = self.triggers([id], |_, src, _, t| src == id && matches!(t, Trigger::MadnessExiled));
+                self.pending.extend(fired);
+            } else if granted_madness {
+                let (cost, mut d, zcc, card_owner) = {
+                    let o = self.obj(id);
+                    (o.def.cost.text.clone(), (*o.def).clone(), o.zcc, o.owner)
+                };
+                let idx = d.abilities.len();
+                d.abilities.push(AbilityDef::TriggeredAbility {
+                    on: Trigger::MadnessExiled,
+                    effects: vec![EffectDef::MadnessCastEffect { cost: cost.clone(), life: 0 }],
+                    targets: Vec::new(),
+                    optional: false,
+                    condition: None,
+                    trigger_condition: None,
+                    set_target_pointer: false,
+                    set_target_pointer_player: false,
+                    limit_per_turn: None,
+                    once_each_turn: false,
+                    modes: Vec::new(),
+                    mode_count: None,
+                    that_player_controls: false,
+                    that_player_name: None,
+                    that_player_owned: false,
+                    check: None,
+                    rule: format!("Madness {cost}"),
+                });
+                self.pending.push(StackItem {
+                    ability: Some((idx, zcc)),
+                    def: Some(Arc::new(d)),
+                    ..StackItem::spell(id, card_owner)
+                });
+            }
         }
         // "when this card is put into a graveyard from …" (`ZoneChangeTriggeredAbility` to the graveyard): the card
         // there triggers, with the batch's other triggers of this move
         if from != Zone::Graveyard
             && self.obj(id).zone == Zone::Graveyard
             && !self.obj(id).token
+            && (from == Zone::Battlefield || !self.graveyard_loses_abilities())
             && self
                 .obj(id)
                 .def
@@ -7000,11 +10237,21 @@ impl Game {
         for mut t in dies {
             // "whenever one or more … die": once a batch, after the batch's other triggers
             if matches!(self.trigger_of(&t), Some(Trigger::DiesAll { batch: true, .. })) {
-                if !self
+                let entry = t.died.map(|(d_id, _)| (d_id, self.obj(d_id).zcc, Zone::Graveyard));
+                if let Some(existing) = self
                     .batch_pending
-                    .iter()
-                    .any(|b| b.card == t.card && b.ability == t.ability && b.from_delayed == t.from_delayed)
+                    .iter_mut()
+                    .find(|b| b.card == t.card && b.ability == t.ability && b.from_delayed == t.from_delayed)
                 {
+                    if let Some(e) = entry {
+                        if !existing.batch.contains(&e) {
+                            existing.batch.push(e);
+                        }
+                    }
+                } else {
+                    if let Some(e) = entry {
+                        t.batch.push(e);
+                    }
                     self.batch_pending.push(t);
                 }
                 continue;
@@ -7032,6 +10279,15 @@ impl Game {
             if t.card != id && self.trigger_of(&t) == Some(&Trigger::DiesAttached { no_card: false }) {
                 t.targets = vec![vec![Target::Obj(id)]];
                 t.target_zcc = vec![vec![self.obj(id).zcc]];
+            }
+            if matches!(self.trigger_of(&t), Some(Trigger::DiesAttachedNecroticPlague)) {
+                t.controller = died_controller;
+            }
+            if matches!(self.trigger_of(&t), Some(Trigger::ArtifactDiesToGyWithMv)) {
+                t.x = lki_mv;
+            }
+            if matches!(self.trigger_of(&t), Some(Trigger::ExiledFromBattlefield { .. })) {
+                t.x = lki_power;
             }
             self.pending.push(t);
         }
@@ -7086,7 +10342,12 @@ impl Game {
                 match zone {
                     Zone::Library => self.player_mut(owner).library.push(h),
                     Zone::Hand => self.player_mut(owner).hand.push(h),
-                    Zone::Graveyard => self.player_mut(owner).graveyard.push(h),
+                    Zone::Graveyard => {
+                        let gy = &mut self.player_mut(owner).graveyard;
+                        if !gy.contains(&h) {
+                            gy.push(h);
+                        }
+                    }
                     Zone::Exile => Arc::make_mut(&mut self.exile).push(h),
                     Zone::Command => Arc::make_mut(&mut self.command).push(h),
                     Zone::Outside => self.player_mut(owner).outside.push(h),
@@ -7094,6 +10355,12 @@ impl Game {
                 }
             }
             return;
+        }
+        if zone == Zone::Exile && !self.obj(id).exiled_face_down {
+            let mv = self.obj(id).def.mana_value() as i32;
+            if mv > self.watch.max_exiled_mv_this_turn {
+                self.watch.max_exiled_mv_this_turn = mv;
+            }
         }
         if from == Zone::Graveyard && zone != Zone::Graveyard {
             self.graveyard_statics.retain(|x| *x != id);
@@ -7106,6 +10373,8 @@ impl Game {
                     let mut library = lib.clone();
                     self.rng.shuffle(&mut library);
                     self.player_mut(owner).library = library;
+                } else if pulmonic_to_top {
+                    self.player_mut(owner).library.insert(0, id);
                 } else {
                     self.player_mut(owner).library.push(id);
                 }
@@ -7129,7 +10398,10 @@ impl Game {
                     let zcc = self.obj(id).zcc;
                     self.watch.to_graveyard_this_combat.push((id, zcc));
                 }
-                self.player_mut(owner).graveyard.push(id)
+                let gy = &mut self.player_mut(owner).graveyard;
+                if !gy.contains(&id) {
+                    gy.push(id);
+                }
             }
             Zone::Battlefield => {
                 if !self.has_type(id, CardType::Land) {
@@ -7167,6 +10439,16 @@ impl Game {
             } else {
                 self.obj_mut(id).commander_zone_pending = None;
             }
+        }
+        if from != Zone::Command
+            && self.obj(id).zone == Zone::Command
+            && !self.obj(id).token
+            && self.obj(id).is_commander
+        {
+            let sources = self.trigger_sources();
+            let fired = self
+                .triggers(sources, |_, _, you, t| matches!(t, Trigger::CommanderPutIntoCommandZone) && you == owner);
+            self.pending.extend(fired);
         }
     }
 }

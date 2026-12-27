@@ -24,12 +24,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     if !cards.is_empty() {
         let zcc = game.obj(cx.source_id()).zcc;
         let shown = cards.iter().map(|c| (*c, Zone::Library)).collect();
-        game.revealed.push(crate::state::Revealed {
-            source: cx.source_id(),
-            zcc,
-            paren: false,
-            cards: shown,
-        });
+        game.revealed.push(crate::state::Revealed { source: cx.source_id(), zcc, paren: false, cards: shown });
     }
     let mut chosen: Vec<ObjId> = Vec::new();
     if !cards.is_empty() {
@@ -43,9 +38,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
                         return false;
                     }
                     let def = &game.obj(*c).def;
-                    def.is(CardType::Artifact)
-                        && !def.is(CardType::Creature)
-                        && def.mana_value() as i32 + sum <= max_mv
+                    def.is(CardType::Artifact) && !def.is(CardType::Creature) && def.mana_value() as i32 + sum <= max_mv
                 })
                 .collect();
             let prev = game.target_progress.take();

@@ -37,14 +37,9 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
         }
     }
     if redhorn > 0 {
-        let basic_lands: Vec<ObjId> = game
-            .player(you)
-            .library
-            .iter()
-            .copied()
-            .filter(|&c| game.has_type(c, CardType::Land) && game.has_supertype(c, "BASIC"))
-            .collect();
-        let chosen = choose_cards_rounds(game, d, you, &basic_lands, 0, redhorn)?;
+        let filter = Filter::of(vec![Pred::Type { t: CardType::Land }, Pred::Supertype { s: "BASIC".into() }]);
+        // `TravelThroughCaradhras.java:83` uses `new TargetCardInLibrary(redhornPass, ...)` (`min == max == redhorn`).
+        let chosen = search_library(game, d, you, &filter, redhorn, redhorn, cx.source_id())?;
         if !chosen.is_empty() && !put_cards(game, d, you, &chosen, crate::card::PutCards::BattlefieldTapped) {
             return None;
         }
@@ -56,7 +51,8 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
         let gy = game.player(you).graveyard.clone();
         if !gy.is_empty() {
             let count = mines.min(gy.len());
-            let chosen = choose_cards(game, d, you, &gy, &gy, count, count, "")?;
+            let rule = item_rule(game, cx.item);
+            let chosen = choose_cards(game, d, you, &gy, &gy, count, count, &rule)?;
             for c in chosen {
                 if game.obj(c).zone == Zone::Graveyard {
                     game.move_to(c, Zone::Hand);

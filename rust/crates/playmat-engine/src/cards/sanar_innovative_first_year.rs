@@ -4,31 +4,14 @@
 //! exiled cards this turn."
 
 use super::*;
-use crate::card::{Color, Filter};
+use crate::card::Filter;
 
 pub const HANDLERS: &[Handler] = &[Handler::effect("SanarInnovativeFirstYear.SanarInnovativeFirstYearEffect", apply)];
 
-/// Bipartite matching for Java's `ColorAssignment`: whether each card in `cards` can be assigned a distinct color from
-/// `roles`.
-fn can_assign(card_colors: &[Vec<Color>], roles: &[Color], idx: usize, used: u8) -> bool {
-    if idx == card_colors.len() {
-        return true;
-    }
-    for (r, role) in roles.iter().enumerate() {
-        let bit = 1u8 << r;
-        if (used & bit) != 0 {
-            continue;
-        }
-        if card_colors[idx].contains(role) && can_assign(card_colors, roles, idx + 1, used | bit) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Reveals from the top of your library until X nonland cards are revealed (X = colors among permanents you control).
-/// You may exile up to one card for each of those colors from among the revealed cards, then shuffle, and each exiled
-/// card may be cast this turn (`useCastSpellOnly = true`, `Duration.EndOfTurn`, `anyColor = false`).
+/// Exiles up to X non-colorless revealed cards via `HumanPlayer.choose(Outcome, Cards, TargetCard)` (which uses
+/// `TargetCard.possibleTargets` without calling `SanarInnovativeFirstYearTarget.canTarget`), shuffles, and allows
+/// casting the exiled cards this turn.
 fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     let you = cx.controller();
     let colors = colors_among(game, you, cx.source_id(), &Filter::default());
@@ -48,44 +31,32 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     game.revealed.push(crate::state::Revealed { source: cx.source_id(), zcc, paren: false, cards: shown });
 
     let mut chosen: Vec<ObjId> = Vec::new();
-    let mut chosen_colors: Vec<Vec<Color>> = Vec::new();
-    while chosen.len() < count {
-        let possible: Vec<ObjId> = cards
-            .iter()
-            .copied()
-            .filter(|c| {
-                if chosen.contains(c) {
-                    return false;
+    loop {
+        let left: Vec<ObjId> =
+            cards.iter().copied().filter(|c| !chosen.contains(c) && !game.colors(*c).is_empty()).collect();
+        let prev_progress = game.target_progress.take();
+        game.target_progress = Some(crate::state::TargetProgress {
+            chosen_players: Vec::new(),
+            chosen_objs: chosen.clone(),
+            can_done: true,
+        });
+        let answer = ask(game, d, you, &Query::Cards { objs: left.clone(), required: false });
+        game.target_progress = prev_progress;
+        match answer {
+            Answer::Obj(o) if chosen.contains(&o) => chosen.retain(|c| *c != o),
+            Answer::Obj(o) if left.contains(&o) => {
+                chosen.push(o);
+                if chosen.len() >= count || cards.iter().all(|c| chosen.contains(c) || game.colors(*c).is_empty()) {
+                    break;
                 }
-                let cols = game.colors(*c);
-                if cols.is_empty() {
-                    return false;
-                }
-                chosen_colors.push(cols);
-                let ok = can_assign(&chosen_colors, &colors, 0, 0);
-                chosen_colors.pop();
-                ok
-            })
-            .collect();
-        if possible.is_empty() {
-            break;
+            }
+            Answer::Stop => return None,
+            Answer::Obj(_) | Answer::Player(_) | Answer::Unknown => {}
+            _ => break,
         }
-        let q = Query::Cards { objs: possible.clone(), required: false };
-        let picked = loop {
-            match ask(game, d, you, &q) {
-                Answer::Obj(o) if possible.contains(&o) => break Some(o),
-                Answer::Obj(_) => {}
-                Answer::Bool(_) | Answer::ModeDone | Answer::ModeCancel => break None,
-                Answer::Stop => return None,
-                _ => {}
-            }
-            if d.stopped() {
-                return None;
-            }
-        };
-        let Some(c) = picked else { break };
-        chosen_colors.push(game.colors(c));
-        chosen.push(c);
+        if d.stopped() {
+            return None;
+        }
     }
 
     let mut exiled: Vec<ObjId> = Vec::new();
@@ -96,9 +67,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
         }
     }
 
-    let mut library = game.player(you).library.clone();
-    game.rng.shuffle(&mut library);
-    game.player_mut(you).library = library;
+    shuffle_library(game, you);
 
     let turn = game.turn;
     for c in exiled {

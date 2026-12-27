@@ -19,9 +19,7 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
         game.move_to(card, Zone::Exile);
         count += 1;
     }
-    let mut library = std::mem::take(&mut game.player_mut(you).library);
-    game.rng.shuffle(&mut library);
-    game.player_mut(you).library = library;
+    shuffle_library(game, you);
     if cx.source_on_battlefield(game) {
         let at = game.timestamp();
         let o = game.obj_mut(src);

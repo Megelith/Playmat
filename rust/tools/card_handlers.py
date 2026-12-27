@@ -40,8 +40,8 @@ STATIC_KINDS = ('continuous', 'replacement', 'replacement_d', 'cost', 'restricti
 _DECL = re.compile(r'Handler::(effect|condition|value|trigger|target|predicate|mana|pay_cost|spend|' + '|'.join(STATIC_KINDS) + r')\(\s*"([\w.]+)"\s*,')
 _FN = re.compile(r'\s*[\w:]+\s*,?\s*\)')
 _PART = re.compile(r'\s*\.(tokens|effects|filters|args|abilities)\(\s*&\[')
-# `.in_any_zone()`, `.on_start(f)` and `.stack_info(f)`: the engine's business only
-_ANY_ZONE = re.compile(r'\s*\.(?:in_any_zone\(\)|(?:on_start|stack_info)\(\s*[\w:]+\s*\))')
+# `.in_any_zone()`, `.lasting()`, `.until_your_next_turn()`, `.on_start(f)` and `.stack_info(f)`: the engine's business only
+_ANY_ZONE = re.compile(r'\s*\.(?:(?:in_any_zone|lasting|until_your_next_turn)\(\)|(?:on_start|stack_info)\(\s*[\w:]+\s*\))')
 _STR = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|r(#*)"(.*?)"\2)\s*,?', re.S)
 
 _cache = None
@@ -194,10 +194,13 @@ def effect(t, cls, args, own_only=False):
                 raise _unsupported(f'counter {args[i]}')
             args[i] = f"{c['name']} {c['amount']}"
         elif kind == 'counter_type':
-            # `CounterType.M1M1`: the engine's name for the counter ("-1/-1")
-            if args[i] not in T.COUNTERS:
+            # `CounterType.M1M1`: the engine's name for the counter ("-1/-1"); `null` means any counter ("")
+            if args[i] == 'null':
+                args[i] = ''
+            elif args[i] in T.COUNTERS:
+                args[i] = T.COUNTERS[args[i]]
+            else:
                 raise _unsupported(f'argument {args[i]}')
-            args[i] = T.COUNTERS[args[i]]
         elif kind == 'put_cards':
             # `PutCards.X`: its engine name (`BATTLEFIELD_TAPPED`)
             m = re.fullmatch(r'PutCards\.(\w+)', args[i])
@@ -306,9 +309,9 @@ def spend(t, expr):
 
 
 def condition(t, expr):
-    """`{"c": "card", …}` for `new XCondition()`, `XCondition.instance` or an enum's constant
-    (`XCondition.TEN`, the handler `Outer.XCondition.TEN`) with a condition handler, or None"""
-    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.instance|(\w+\.[A-Z][A-Z0-9_]*)', expr.strip())
+    """`{"c": "card", …}` for `new XCondition()`, `XCondition.instance`, `XCondition.getInstance()` or an enum's
+    constant (`XCondition.TEN`, the handler `Outer.XCondition.TEN`) with a condition handler, or None"""
+    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.(?:instance|getInstance\(\))|(\w+\.[A-Z][A-Z0-9_]*)', expr.strip())
     name = m and find(getattr(t, 'source', None), m.group(1) or m.group(2) or m.group(3), 'condition')
     # `new XCondition(…)` with arguments: only a handler named for the card (`OuterCardClass.XCondition`, written
     # for the card's arguments)
@@ -321,9 +324,10 @@ def condition(t, expr):
 
 
 def value(t, expr):
-    """`{"v": "card", …}` for `new XValue()` or `XValue.instance` with a value handler, or None; `new XValue(…)` with
-    arguments only with a handler named for the card (`OuterCardClass.XValue`, written for the card's arguments)"""
-    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.instance|(\w+\.[A-Z][A-Z0-9_]*)', expr.strip())
+    """`{"v": "card", …}` for `new XValue()`, `XValue.instance`, `XValue.getInstance()` or an enum constant with a
+    value handler, or None; `new XValue(…)` with arguments only with a handler named for the card
+    (`OuterCardClass.XValue`, written for the card's arguments)"""
+    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.(?:instance|getInstance\(\))|(\w+\.[A-Z][A-Z0-9_]*)', expr.strip())
     name = m and find(getattr(t, 'source', None), m.group(1) or m.group(2) or m.group(3), 'value')
     if not m and (m := re.fullmatch(r'new (\w+)\(.+\)', expr.strip(), re.S)):
         name = find(getattr(t, 'source', None), m.group(1), 'value', own_only=True)
@@ -331,12 +335,16 @@ def value(t, expr):
 
 
 def predicate(expr):
-    """`{"p": "card", …}` for `XPredicate.instance` or `new XPredicate()` with a predicate handler, or None"""
-    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.(?:instance|INSTANCE)', expr.strip())
-    name = m and find(SOURCE, m.group(1) or m.group(2), 'predicate')
+    """`{"p": "card", …}` for `XPredicate.instance`, `XPredicate.CONST` or `new XPredicate()` with a predicate
+    handler, or None"""
+    m = re.fullmatch(r'new (\w+)\(\)|(\w+)\.(?:instance|INSTANCE)|(\w+\.[A-Z][A-Z0-9_]*)', expr.strip())
+    name = m and find(SOURCE, m.group(1) or m.group(2) or m.group(3), 'predicate')
     # `new XPredicate(…)` with arguments: only a handler named for the card (written for the card's arguments)
     if not m and (m := re.fullmatch(r'new (\w+)\(.+\)', expr.strip(), re.S)):
         name = find(SOURCE, m.group(1), 'predicate', own_only=True)
+    # a method reference (`XWatcher::checkSpell`): only a handler named for the card (`OuterCardClass.X.method`)
+    elif not m and (m := re.fullmatch(r'(\w+)::(\w+)', expr.strip())):
+        name = find(SOURCE, f'{m.group(1)}.{m.group(2)}', 'predicate', own_only=True)
     return {'p': 'card', 'handler': name} if name else None
 
 
@@ -399,6 +407,25 @@ def trigger(t, cls, args):
     if not any('handler' in e for e in a.get('effects', [])):
         for m in re.finditer(r'(?:this\.)?addEffect\((new .*?)\);', body.group(1) if body else '', re.S):
             a.setdefault('effects', []).append(t.effect(m.group(1)))
+        # additional modal trigger modes (`this.addMode(new Mode(effect)...)`, e.g. Jin Sakai)
+        src_body = body.group(1) if body else ''
+        for m in re.finditer(r'(?:this\.)?addMode\s*\(', src_body):
+            inner_call = T.balanced_args(src_body, m.end() - 1).strip()
+            mm = re.match(r'new Mode\s*\(', inner_call)
+            if not mm:
+                continue
+            first_eff = T.balanced_args(inner_call, mm.end() - 1).strip()
+            tail = inner_call[mm.end() + len(first_eff) + 1:]
+            meffs = [t.effect(first_eff)]
+            mtgts = []
+            for em in re.finditer(r'\.addEffect\s*\(', tail):
+                meffs.append(t.effect(T.balanced_args(tail, em.end() - 1)))
+            for tm in re.finditer(r'\.addTarget\s*\(', tail):
+                mtgts.append(t.target(T.balanced_args(tail, tm.end() - 1)))
+            mode_def = {'effects': meffs}
+            if mtgts:
+                mode_def['targets'] = mtgts
+            a.setdefault('modes', []).append(mode_def)
     a['java'] = cls
     a['check'] = name
     return a

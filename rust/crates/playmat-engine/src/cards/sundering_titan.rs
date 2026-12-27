@@ -3,7 +3,7 @@
 
 use super::*;
 
-const BASIC_LAND_TYPES: [&str; 5] = ["Plains", "Island", "Swamp", "Mountain", "Forest"];
+const BASIC_LAND_TYPES: [&str; 5] = ["Forest", "Island", "Mountain", "Plains", "Swamp"];
 
 pub const HANDLERS: &[Handler] = &[Handler::effect("SunderingTitan.SunderingTitanDestroyLandEffect", apply)];
 
@@ -17,7 +17,9 @@ fn apply(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
             .battlefield
             .iter()
             .copied()
-            .filter(|&id| game.has_type(id, CardType::Land) && game.has_subtype(id, land_type))
+            .filter(|&id| {
+                !game.obj(id).phased_out && game.has_type(id, CardType::Land) && game.has_subtype(id, land_type)
+            })
             .collect();
         if possible.is_empty() {
             continue;

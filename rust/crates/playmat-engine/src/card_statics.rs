@@ -154,9 +154,14 @@ pub(crate) type AffectsFn = fn(&Game, &StaticCx, ObjId) -> bool;
 /// A Layer 5 color change: `Some((colors, replace))` to set (`replace = true`) or add colors
 pub(crate) type ColorFn = fn(&Game, &StaticCx, ObjId) -> Option<(Vec<crate::card::Color>, bool)>;
 
+/// A Layer 3 text change: `Some(name)` replaces an object's name
+pub(crate) type NameFn = fn(&Game, &StaticCx, ObjId) -> Option<String>;
+
 /// A continuous effect's layer (Java's `Layer` and `SubLayer`), with what it does to an object it affects there
 #[allow(dead_code)]
 pub(crate) enum Layer {
+    /// layer 3, `TextChangingEffects_3`: the object's name
+    SetName(NameFn),
     /// layer 4, `TypeChangingEffects_4`: the subtypes it adds
     Type(fn(&Game, &StaticCx, ObjId) -> Vec<String>),
     /// layer 4, `TypeChangingEffects_4`: replaces all subtypes when `Some` is returned
@@ -189,6 +194,7 @@ impl Layer {
     #[allow(dead_code)]
     pub fn java(&self) -> (&'static str, &'static str) {
         match self {
+            Layer::SetName(_) => ("TextChangingEffects_3", "NA"),
             Layer::Type(_)
             | Layer::SetSubTypes(_)
             | Layer::CardType(_)
@@ -448,6 +454,9 @@ pub(crate) enum Restrict {
     CantBlock(fn(&Game, &StaticCx, ObjId, ObjId) -> bool),
     /// `canAttack` is false
     CantAttack(fn(&Game, &StaticCx, ObjId) -> bool),
+    /// `canAttackCheckAfter` is false (`(game, cx, attacker, all_attackers)` -> true means cannot attack)
+    #[allow(dead_code)]
+    CantAttackCheckAfter(fn(&Game, &StaticCx, ObjId, &[ObjId]) -> bool),
     /// `canTransform` is false (`PermanentImpl.checkTransformRestrictionEffects`)
     CantTransform(fn(&Game, &StaticCx, ObjId) -> bool),
 }
@@ -547,6 +556,35 @@ pub(crate) enum Rule {
     CantDraw(fn(&Game, &StaticCx, Seat) -> bool),
     /// `GAIN_LIFE`: `seat` can't gain life
     CantGainLife(fn(&Game, &StaticCx, Seat) -> bool),
+    /// `RestrictionUntapNotMoreThanEffect`: during `seat`'s untap step, `seat` can't untap more than `n` permanents
+    /// matching `filter`
+    UntapLimit(UntapLimitFn),
+    /// `PayCostToAttackBlockEffectImpl` on `DECLARE_ATTACKER`: `(attacker, defender, attacking_pw)`
+    AttackTax(AttackTaxFn),
+    /// `PayCostToAttackBlockEffectImpl` on `DECLARE_BLOCKER`: `(blocker, attacker)`
+    BlockTax(BlockTaxFn),
+    /// `COUNTER`: spell `id` on the stack can't be countered
+    CantBeCountered(CantBeCounteredFn),
+    /// `SACRIFICE_PERMANENT`: permanent `id` can't be sacrificed (with optional resolving spell/ability controller)
+    CantSacrifice(CantSacrificeFn),
+    /// `PREVENT_DAMAGE`: damage from `source` to `to` (`combat`) can't be prevented
+    CantPreventDamage(CantPreventDamageFn),
+}
+
+pub(crate) type UntapLimitFn = fn(&Game, &StaticCx, Seat) -> Option<(usize, crate::card::Filter)>;
+pub(crate) type AttackTaxFn = fn(&Game, &StaticCx, ObjId, Seat, Option<(ObjId, u32)>) -> Option<AttackBlockTax>;
+pub(crate) type BlockTaxFn = fn(&Game, &StaticCx, ObjId, Option<ObjId>) -> Option<AttackBlockTax>;
+pub(crate) type CantBeCounteredFn = fn(&Game, &StaticCx, ObjId) -> bool;
+pub(crate) type CantSacrificeFn = fn(&Game, &StaticCx, ObjId, Option<Seat>) -> bool;
+pub(crate) type CantPreventDamageFn = fn(&Game, &StaticCx, ObjId, Target, bool) -> bool;
+
+/// A cost to declare an attacker or blocker (`PayCostToAttackBlockEffectImpl`)
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum AttackBlockTax {
+    Mana(String, Option<String>),
+    Life(i32),
+    Cost(Box<crate::card::CostDef>),
 }
 
 /// The rules a rule-modifying handler's hook has (`Rule::Several`'s, or its one); none for another kind
@@ -585,6 +623,9 @@ pub(crate) enum AsThough {
     PlayThen(fn(&Game, &StaticCx, Seat, ObjId, &CardDef) -> Option<PlayWay>, CastThisWayFn),
     /// `BLOCK_DRAGON`: the creature `id` can block Dragons with flying as though it had reach (`FlyingAbility`)
     BlockDragon(fn(&Game, &StaticCx, ObjId) -> bool),
+    /// `BLOCK_LANDWALK` / `BLOCK_*WALK`: `blocker` can block creatures with `land` (`Some("Island")` etc., or `None`
+    /// for non-basic landwalk) as though they didn't have it
+    BlockLandwalk(fn(&Game, &StaticCx, ObjId, Option<&str>) -> bool),
     /// `ACTIVATE_AS_INSTANT`: `seat` may activate the ability at `index` of `id` any time they could cast an
     /// instant (Teferi, Master of Time's loyalty abilities)
     ActivateAsInstant(fn(&Game, &StaticCx, Seat, ObjId, usize) -> bool),
@@ -667,7 +708,19 @@ impl<'de> serde::Deserialize<'de> for StaticHandler {
 fn has_card_static(e: &EffectDef) -> bool {
     match e {
         EffectDef::CardStatic { .. } => true,
-        EffectDef::ConditionalContinuousEffect { effect, .. } => has_card_static(effect),
+        EffectDef::ConditionalContinuousEffect { effect, .. } | EffectDef::ConditionalAsThoughEffect { effect, .. } => {
+            has_card_static(effect)
+        }
+        _ => false,
+    }
+}
+
+fn has_any_zone_card_static(e: &EffectDef) -> bool {
+    match e {
+        EffectDef::CardStatic { handler, .. } => handler.0.any_zone,
+        EffectDef::ConditionalContinuousEffect { effect, .. } | EffectDef::ConditionalAsThoughEffect { effect, .. } => {
+            has_any_zone_card_static(effect)
+        }
         _ => false,
     }
 }
@@ -688,11 +741,33 @@ fn visit(
             let cx = StaticCx { source, controller, timestamp, args, effects, filters, abilities, targets };
             f(handler.hook(), &cx, e);
         }
-        // the condition only for a handler's effect: a condition can ask the queries the handlers answer
+        // the condition only for a handler's effect: a condition can ask the queries the handlers answer. Guard
+        // against re-entering the same conditional effect (e.g. Galactus checking Pred::Name -> set_name ->
+        // each_static -> Galactus).
         EffectDef::ConditionalContinuousEffect { effect, condition }
-            if has_card_static(effect) && game.condition_holds(Some(condition), controller, source) =>
+        | EffectDef::ConditionalAsThoughEffect { effect, condition }
+            if has_card_static(effect) =>
         {
-            visit(game, effect, source, controller, timestamp, targets, f);
+            thread_local!(static IN_COND: std::cell::RefCell<Vec<(ObjId, u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) });
+            let key = (source, timestamp, e as *const EffectDef as usize);
+            let entered = IN_COND.with(|s| {
+                let mut v = s.borrow_mut();
+                if v.contains(&key) {
+                    false
+                } else {
+                    v.push(key);
+                    true
+                }
+            });
+            if entered {
+                let holds = game.condition_holds(Some(condition), controller, source);
+                IN_COND.with(|s| {
+                    s.borrow_mut().pop();
+                });
+                if holds {
+                    visit(game, effect, source, controller, timestamp, targets, f);
+                }
+            }
         }
         _ => {}
     }
@@ -705,7 +780,11 @@ pub(crate) fn each_static(game: &Game, f: &mut dyn FnMut(&'static Hook, &StaticC
         let o = game.obj(*src);
         let zcc = o.zcc;
         for a in &o.def.abilities {
-            let AbilityDef::SimpleStaticAbility { effects, .. } = a else { continue };
+            let (AbilityDef::SimpleStaticAbility { effects, .. }
+            | AbilityDef::AsEntersBattlefieldAbility { effects, .. }) = a
+            else {
+                continue;
+            };
             if game.lost_until_eot.iter().any(|(id, z, ab, t)| *id == *src && *z == zcc && *t == game.turn && ab == a)
                 || game.lost_until_turn_of.iter().any(|(id, z, ab, _)| *id == *src && *z == zcc && ab == a)
             {
@@ -749,7 +828,9 @@ pub(crate) fn each_static(game: &Game, f: &mut dyn FnMut(&'static Hook, &StaticC
         }
         IN_GIVEN.with(|x| x.set(false));
     }
-    for g in game.grants.iter() {
+    for g in
+        game.grants.iter().chain(game.grants_eoc.iter()).chain(game.grants_until_next_eot.iter().map(|(_, _, g)| g))
+    {
         let AbilityDef::SimpleStaticAbility { effects, .. } = &g.ability else { continue };
         let o = game.obj(g.target);
         if o.zone == Zone::Battlefield && o.zcc == g.zcc {
@@ -766,20 +847,49 @@ pub(crate) fn each_static(game: &Game, f: &mut dyn FnMut(&'static Hook, &StaticC
 /// A card's own static abilities' handlers that work in every zone (`Handler::any_zone`: "this spell costs {2} less
 /// to cast"), while it isn't on the battlefield
 fn each_own_static(game: &Game, id: ObjId, f: &mut dyn FnMut(&'static Hook, &StaticCx, &EffectDef)) {
+    let def = &game.obj(id).def;
+    each_own_static_of(game, id, def, f);
+}
+
+fn each_own_static_of(game: &Game, id: ObjId, def: &CardDef, f: &mut dyn FnMut(&'static Hook, &StaticCx, &EffectDef)) {
     let o = game.obj(id);
     if o.zone == Zone::Battlefield {
         return;
     }
-    for a in &o.def.abilities {
+    for a in &def.abilities {
         let AbilityDef::SimpleStaticAbility { effects, .. } = a else { continue };
         for e in effects {
-            if let EffectDef::CardStatic { handler, .. } = e {
-                if handler.0.any_zone {
-                    visit(game, e, id, o.controller, 0, &[], f);
-                }
+            if has_any_zone_card_static(e) {
+                visit(game, e, id, o.controller, 0, &[], f);
             }
         }
     }
+}
+
+/// Whether `effect` is a resolved static that lasts "for as long as {this} remains tapped" and must be discarded
+/// permanently when its source untaps (rather than re-activating if the source taps again later).
+pub(crate) fn is_while_source_tapped_static(effect: &EffectDef) -> bool {
+    matches!(
+        effect,
+        EffectDef::CardStatic { handler, .. }
+            if matches!(
+                handler.0.java,
+                "TheBlackstaffOfWaterdeep.TheBlackstaffOfWaterdeepEffect"
+                    | "HisokasGuard.HisokasGuardGainAbilityTargetEffect"
+                    | "ImmovableRod.ImmovableRodAbilityEffect"
+                    | "ImmovableRod.ImmovableRodAttackBlockTargetEffect"
+                    | "ThranWeaponry.ThranWeaponryEffect"
+            )
+    )
+}
+
+/// Whether `effect` is a resolved static that lasts "for as long as [target 0] remains tapped" and must be discarded
+/// permanently when its target untaps.
+pub(crate) fn is_while_target_tapped_static(effect: &EffectDef) -> bool {
+    matches!(
+        effect,
+        EffectDef::CardStatic { handler, .. } if handler.0.java == "BraidedNet.BraidedNetEffect"
+    )
 }
 
 /// A `CardStatic` resolving as a one-shot effect: it lasts until the turn's cleanup, pointed at the resolving
@@ -792,6 +902,10 @@ pub(crate) fn resolve_static(
     controller: Seat,
     legal: &[Vec<Target>],
 ) -> Option<()> {
+    if is_while_source_tapped_static(effect) && (game.obj(source).zone != Zone::Battlefield || !game.obj(source).tapped)
+    {
+        return Some(());
+    }
     let timestamp = game.timestamp();
     // (the first target's, as Java's target pointer)
     let mut targets: Vec<(Target, u32)> = legal
@@ -978,6 +1092,31 @@ pub(crate) fn set_subtypes(game: &Game, id: ObjId) -> Option<Vec<String>> {
     out.map(|(_, st)| st)
 }
 
+/// Layer 3: the latest name-changing effect that affects `id`
+pub(crate) fn set_name(game: &Game, id: ObjId) -> Option<String> {
+    thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if INSIDE.with(|x| x.replace(true)) {
+        return None;
+    }
+    let mut out: Option<(u64, String)> = None;
+    each_static(game, &mut |h, cx, _| {
+        let Hook::Continuous(c) = h else { return };
+        for layer in c.layers() {
+            if let Layer::SetName(f) = layer {
+                if (c.affects)(game, cx, id) {
+                    if let Some(name) = f(game, cx, id) {
+                        if out.as_ref().is_none_or(|(timestamp, _)| cx.timestamp >= *timestamp) {
+                            out = Some((cx.timestamp, name));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    INSIDE.with(|x| x.set(false));
+    out.map(|(_, name)| name)
+}
+
 /// Layer 5: applies `Layer::Color` handlers to `base` colors for `id` (with re-entrancy guard).
 pub(crate) fn apply_colors(game: &Game, id: ObjId, mut base: Vec<crate::card::Color>) -> Vec<crate::card::Color> {
     thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -1093,6 +1232,31 @@ fn has_subtype_now(game: &Game, id: ObjId, s: &str) -> bool {
     out
 }
 
+/// Layer 4: whether `id` already has subtype `s` before a Layer 4 handler at `before_ts` runs (printed subtypes,
+/// non-handler added subtypes, or any Layer 4 `Layer::Type` handler with an earlier timestamp). Because `cx.timestamp`
+/// strictly decreases on nested calls, evaluation is acyclic.
+pub(crate) fn has_subtype_before(game: &Game, id: ObjId, s: &str, before_ts: u64) -> bool {
+    if game.obj(id).def.subtypes.iter().any(|x| x == s) || game.added_subtypes(id).contains(&s) {
+        return true;
+    }
+    let mut out = false;
+    each_static(game, &mut |h, cx, _| {
+        if out || cx.timestamp >= before_ts {
+            return;
+        }
+        let Hook::Continuous(c) = h else { return };
+        for layer in c.layers() {
+            if let Layer::Type(f) = layer {
+                if (c.affects)(game, cx, id) && f(game, cx, id).iter().any(|x| x == s) {
+                    out = true;
+                    return;
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Layer 4: whether a handler gives `id` the supertype `s` (e.g. "LEGENDARY")
 pub(crate) fn has_supertype(game: &Game, id: ObjId, s: &str) -> bool {
     thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -1126,7 +1290,7 @@ pub(crate) fn cant_block(game: &Game, blocker: ObjId, attacker: ObjId) -> bool {
             out = restrict.iter().any(|r| match r {
                 Restrict::CantBeBlocked(f) => applies(game, cx, attacker) && f(game, cx, attacker, blocker),
                 Restrict::CantBlock(f) => applies(game, cx, blocker) && f(game, cx, blocker, attacker),
-                Restrict::CantAttack(_) | Restrict::CantTransform(_) => false,
+                Restrict::CantAttack(_) | Restrict::CantAttackCheckAfter(_) | Restrict::CantTransform(_) => false,
             });
         }
     });
@@ -1144,6 +1308,26 @@ pub(crate) fn cant_attack(game: &Game, attacker: ObjId) -> bool {
             out = restrict
                 .iter()
                 .any(|r| matches!(r, Restrict::CantAttack(f) if applies(game, cx, attacker) && f(game, cx, attacker)));
+        }
+    });
+    out
+}
+
+/// Whether a handler's `canAttackCheckAfter` restriction removes `attacker` given `attackers`
+pub(crate) fn cant_attack_check_after(game: &Game, attacker: ObjId, attackers: &[ObjId]) -> bool {
+    let mut out = false;
+    each_static(game, &mut |h, cx, _| {
+        if out {
+            return;
+        }
+        if let Hook::Restriction(Restriction { applies, restrict }) = h {
+            out = restrict.iter().any(|r| {
+                matches!(
+                    r,
+                    Restrict::CantAttackCheckAfter(f)
+                        if applies(game, cx, attacker) && f(game, cx, attacker, attackers)
+                )
+            });
         }
     });
     out
@@ -1177,7 +1361,7 @@ pub(crate) fn cant_cast(game: &Game, seat: Seat, id: ObjId, face: &CardDef) -> b
         }
     };
     each_static(game, &mut check);
-    each_own_static(game, id, &mut check);
+    each_own_static_of(game, id, face, &mut check);
     out
 }
 
@@ -1194,7 +1378,7 @@ pub(crate) fn cant_cast_on_stack(game: &Game, seat: Seat, id: ObjId, face: &Card
     };
     each_static(game, &mut check);
     // the spell's own (`Zone.ALL`: `CastAsThoughItHadFlashIfConditionAbility`'s "can't flash unless")
-    each_own_static(game, id, &mut check);
+    each_own_static_of(game, id, face, &mut check);
     out
 }
 
@@ -1464,6 +1648,17 @@ pub(crate) fn block_dragon(game: &Game, id: ObjId) -> bool {
     out
 }
 
+/// Whether an as-though handler lets `blocker` ignore landwalk of `land` (`AsThough::BlockLandwalk`)
+pub(crate) fn block_landwalk(game: &Game, blocker: ObjId, land: Option<&str>) -> bool {
+    let mut out = false;
+    each_static(game, &mut |h, cx, _| {
+        if let Hook::AsThough(AsThough::BlockLandwalk(f)) = h {
+            out = out || f(game, cx, blocker, land);
+        }
+    });
+    out
+}
+
 /// Whether an as-though handler lets `seat` foretell cards on any player's turn
 pub(crate) fn foretell_any_time(game: &Game, seat: Seat) -> bool {
     let mut out = false;
@@ -1486,11 +1681,11 @@ pub(crate) fn activate_haste(game: &Game, id: ObjId) -> bool {
     out
 }
 
-/// The as-though handlers that let `seat` play `id` as `face` from where it is (a graveyard or exile): each source
-/// with the way it allows, the statics in play first, then the card's own
+/// The as-though handlers that let `seat` play `id` as `face` from where it is (`AsThough::Play` / `PlayThen`):
+/// each source with the way it allows, the statics in play first, then the card's own
 pub(crate) fn play_ways(game: &Game, seat: Seat, id: ObjId, face: &CardDef) -> Vec<(ObjId, PlayWay)> {
     let mut out: Vec<(ObjId, PlayWay)> = Vec::new();
-    if !matches!(game.obj(id).zone, Zone::Graveyard | Zone::Exile | Zone::Library) {
+    if !matches!(game.obj(id).zone, Zone::Hand | Zone::Graveyard | Zone::Exile | Zone::Library) {
         return out;
     }
     let mut check = |h: &'static Hook, cx: &StaticCx, _: &EffectDef| {
@@ -1749,7 +1944,11 @@ fn each_static_left(
         }
         let o = game.obj(*src);
         for a in &o.def.abilities {
-            let AbilityDef::SimpleStaticAbility { effects, .. } = a else { continue };
+            let (AbilityDef::SimpleStaticAbility { effects, .. }
+            | AbilityDef::AsEntersBattlefieldAbility { effects, .. }) = a
+            else {
+                continue;
+            };
             for e in effects {
                 visit(game, e, *src, o.controller, game.static_at(*src), &[], f);
             }
@@ -1758,14 +1957,13 @@ fn each_static_left(
 }
 
 /// How many replacement handlers apply to `ev` as it is (to count Java's "which first" questions with the engine's
-/// own replacements of the event)
+/// own replacements of the event). A permanent's own enters-the-battlefield replacement applies to its entry.
 pub(crate) fn replacements_applying(game: &Game, ev: &Event) -> usize {
     let mut keys: Vec<(ObjId, EffectDef)> = Vec::new();
     let mut count = |h: &'static Hook, cx: &StaticCx, e: &EffectDef| {
         if let Hook::Replacement(Replacement { events, applies, .. }) = h {
             if events.contains(&ev.kind)
                 && !ev.applied.contains(&cx.source)
-                && !own_entering(ev, cx)
                 && applies(game, cx, ev)
                 && !keys.iter().any(|(s, eff)| *s == cx.source && eff == e)
             {
@@ -1776,15 +1974,6 @@ pub(crate) fn replacements_applying(game: &Game, ev: &Event) -> usize {
     each_static(game, &mut count);
     each_static_left(game, ev.kind, ev.from, &mut count);
     keys.len()
-}
-
-/// A permanent's own statics don't see it entering (Java's aren't active until it's on the battlefield). An effect
-/// that resolved pointed at the entering card isn't one of them, even with that card as its source: the watcher's
-/// `AddCounterEnteringCreatureEffect` of a spell Osteomancer Adept let you cast has the spell's ability as its source.
-fn own_entering(ev: &Event, cx: &StaticCx) -> bool {
-    ev.kind == EventType::EntersBattlefield
-        && ev.target == Some(cx.source)
-        && !cx.targets.iter().any(|(t, _)| *t == Target::Obj(cx.source))
 }
 
 /// Whether a replacement handler for events of `kind` is in play
@@ -1810,6 +1999,28 @@ pub(crate) fn extra_triggers(game: &Game, t: &StackItem) -> usize {
         }
     });
     n
+}
+
+/// Preview what `TAPPED_FOR_MANA` replacements do to `m` when `id` is tapped for mana by `seat`, on a scratch
+/// `Game` clone so callers doing playable/mana-option checks never mutate live game state.
+pub(crate) fn preview_tapped_for_mana(
+    scratch: &mut Game,
+    seat: Seat,
+    id: ObjId,
+    m: crate::card::Mana,
+) -> crate::card::Mana {
+    let mut ev = Event::new(EventType::TappedForMana, seat);
+    ev.target = Some(id);
+    ev.amount = m.total() as i32;
+    ev.mana = Some(m);
+    replace_event(scratch, &mut ev, 0);
+    if let Some(n) = ev.colorless {
+        crate::card::Mana { colorless: n, ..crate::card::Mana::default() }
+    } else if let Some(changed) = ev.mana {
+        changed
+    } else {
+        m
+    }
 }
 
 /// The replacement handlers for `ev` (Java's `ContinuousEffects.replaceEvent`), with `others` more of the engine's
@@ -1844,7 +2055,6 @@ fn replace_event_inner(
                     && (has_decider || replace_d.is_none())
                     && !initial_applied.contains(&cx.source)
                     && !applied_instances.contains(&(cx.source, cx.timestamp))
-                    && !own_entering(ev, cx)
                     && applies(game, cx, ev)
                 {
                     found.push((e.clone(), cx.source, cx.controller, cx.timestamp, cx.targets.to_vec()));
@@ -1856,10 +2066,13 @@ fn replace_event_inner(
         if found.is_empty() {
             return Some(false);
         }
-        let mut distinct: Vec<(ObjId, &EffectDef)> = Vec::new();
+        // `HumanPlayer.chooseReplacementEffect` (GH #645): identical copies (same card name and effect, ignoring
+        // object short ids) collapse to one choice and do not prompt
+        let mut distinct: Vec<(&str, &EffectDef)> = Vec::new();
         for (e, src, _, _, _) in &found {
-            if !distinct.iter().any(|(s, eff)| *s == *src && *eff == e) {
-                distinct.push((*src, e));
+            let name = game.obj(*src).def.name.as_str();
+            if !distinct.iter().any(|(n, eff)| *n == name && *eff == e) {
+                distinct.push((name, e));
             }
         }
         if distinct.len() + others > 1 {
@@ -1953,11 +2166,99 @@ pub(crate) fn no_defender(game: &Game, id: ObjId) -> bool {
 }
 
 /// Whether an `AsThough::SpendManaAsAnyColor` lets `seat` spend mana as any color for `id`
-#[allow(dead_code)]
 pub(crate) fn spend_mana_as_any_color(game: &Game, seat: Seat, id: ObjId) -> bool {
     let mut yes = false;
     each_static(game, &mut |h, cx, _| {
         yes = yes || matches!(h, Hook::AsThough(AsThough::SpendManaAsAnyColor(f)) if f(game, cx, seat, id));
+    });
+    yes
+}
+
+/// All `Rule::UntapLimit` restrictions applying during `seat`'s untap step: `(source, limit, filter)`
+pub(crate) fn untap_limits(game: &Game, seat: Seat) -> Vec<(ObjId, usize, crate::card::Filter)> {
+    let mut out = Vec::new();
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::UntapLimit(f) = r {
+                if let Some((n, filter)) = f(game, cx, seat) {
+                    out.push((cx.source, n, filter));
+                }
+            }
+        }
+    });
+    out
+}
+
+/// All `Rule::AttackTax` costs applying to `attacker` attacking `defender` (or planeswalker `pw`)
+pub(crate) fn card_attack_taxes(
+    game: &Game,
+    attacker: ObjId,
+    defender: Seat,
+    pw: Option<(ObjId, u32)>,
+) -> Vec<AttackBlockTax> {
+    let mut out = Vec::new();
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::AttackTax(f) = r {
+                if let Some(tax) = f(game, cx, attacker, defender, pw) {
+                    out.push(tax);
+                }
+            }
+        }
+    });
+    out
+}
+
+/// All `Rule::BlockTax` costs applying to `blocker` blocking `attacker`
+pub(crate) fn card_block_taxes(game: &Game, blocker: ObjId, attacker: Option<ObjId>) -> Vec<AttackBlockTax> {
+    let mut out = Vec::new();
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::BlockTax(f) = r {
+                if let Some(tax) = f(game, cx, blocker, attacker) {
+                    out.push(tax);
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Whether a `Rule::CantBeCountered` handler stops `spell` from being countered
+pub(crate) fn card_cant_be_countered(game: &Game, spell: ObjId) -> bool {
+    let mut yes = false;
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::CantBeCountered(f) = r {
+                yes = yes || f(game, cx, spell);
+            }
+        }
+    });
+    yes
+}
+
+/// Whether a `Rule::CantSacrifice` handler stops `id` from being sacrificed
+pub(crate) fn card_cant_sacrifice(game: &Game, id: ObjId, cause_controller: Option<Seat>) -> bool {
+    let mut yes = false;
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::CantSacrifice(f) = r {
+                yes = yes || f(game, cx, id, cause_controller);
+            }
+        }
+    });
+    yes
+}
+
+/// Whether a `Rule::CantPreventDamage` handler stops damage from `source` to `to` from being prevented
+pub(crate) fn card_cant_prevent_damage(game: &Game, source: ObjId, to: Target, combat: bool) -> bool {
+    let mut yes = false;
+    each_static(game, &mut |h, cx, _| {
+        for r in rule_parts(h) {
+            if let Rule::CantPreventDamage(f) = r {
+                yes = yes || f(game, cx, source, to, combat);
+            }
+        }
     });
     yes
 }
