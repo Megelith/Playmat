@@ -629,6 +629,7 @@ public enum SubType {
     YANGGU("Yanggu", SubTypeSet.PlaneswalkerType),
     YANLING("Yanling", SubTypeSet.PlaneswalkerType),
     YODA("Yoda", SubTypeSet.PlaneswalkerType, true),  // Star Wars,
+    RULEBREAKER("Rulebreaker", SubTypeSet.PlaneswalkerType),
     ZARIEL("Zariel", SubTypeSet.PlaneswalkerType);
 
     private static final Logger LOGGER = Logger.getLogger(SubType.class);
