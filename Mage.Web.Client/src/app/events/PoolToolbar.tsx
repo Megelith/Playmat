@@ -9,6 +9,7 @@ const COLOR_PIPS = [
   { key: 'green', symbol: 'g', label: 'Green' },
 ] as const;
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function readSortMode(storageKey: string): PoolSortMode {
   try {
     const v = localStorage.getItem(storageKey);
@@ -17,6 +18,7 @@ export function readSortMode(storageKey: string): PoolSortMode {
   return 'cost';
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function saveSortMode(storageKey: string, mode: PoolSortMode) {
   try {
     localStorage.setItem(storageKey, mode);
