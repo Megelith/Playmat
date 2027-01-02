@@ -1,5 +1,6 @@
 //! The Unluckiest Planeswalker:
-//! "+1: Add one mana of any color. When you spend this mana to cast an Aura spell this turn, create a 1/1 red Gremlin
+//! "Rulebreaker — A deck with this commander can have Aura cards of any color identity and any basic land cards.
+//! +1: Add one mana of any color. When you spend this mana to cast an Aura spell this turn, create a 1/1 red Gremlin
 //! creature token.
 //! -3: Discard your hand, then draw cards equal to twice the number of Auras you control. For each Aura attached to
 //! you, attach it to an opponent of your choice.
@@ -8,8 +9,59 @@
 use super::*;
 
 pub const HANDLERS: &[Handler] = &[
+    Handler::effect("TheUnluckiestPlaneswalker.PlusOneEffect", plus_one),
     Handler::effect("TheUnluckiestPlaneswalker.TheUnluckiestPlaneswalkerMinusEffect", minus_three),
 ];
+
+fn plus_one(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
+    let you = cx.controller();
+    let add_mana: EffectDef = serde_json::from_value(serde_json::json!({
+        "class": "AddManaOfAnyColorEffect",
+        "amount": 1,
+    }))
+    .ok()?;
+    cx.run(game, d, std::slice::from_ref(&add_mana));
+    if d.stopped() {
+        return None;
+    }
+    let ability: AbilityDef = serde_json::from_value(serde_json::json!({
+        "class": "TriggeredAbility",
+        "on": {"e": "spell_cast", "filter": [{"p": "subtype", "s": "Aura"}], "who": "you"},
+        "effects": [{
+            "class": "CreateTokenEffect",
+            "amount": 1,
+            "token": {
+                "abilities": [],
+                "class": "Gremlin11Token",
+                "colors": ["R"],
+                "images": {"AER": 1},
+                "name": "Gremlin Token",
+                "power": 1,
+                "subtypes": ["Gremlin"],
+                "toughness": 1,
+                "types": ["CREATURE"]
+            }
+        }],
+        "optional": false,
+        "rule": "When you spend this mana to cast an Aura spell this turn, create a 1/1 red Gremlin creature token."
+    }))
+    .expect("TheUnluckiestPlaneswalker +1 delayed trigger");
+    let mut def = (*game.obj(cx.source_id()).def).clone();
+    def.abilities = vec![ability];
+    let holder = game.create_obj(Arc::new(def), you, Zone::Command);
+    game.obj_mut(holder).trigger_order = (1 << 32) + holder.0 as u64;
+    game.delayed_triggers.push(crate::state::DelayedTrigger {
+        holder,
+        source: cx.source,
+        targets: Vec::new(),
+        target_zcc: Vec::new(),
+        end_of_turn: true,
+        until_end_of_next_turn: None,
+        until_your_next_turn: None,
+        once: true,
+    });
+    Some(())
+}
 
 fn minus_three(game: &mut Game, d: &mut dyn Decider, cx: &EffectCx) -> Option<()> {
     let you = cx.controller();
