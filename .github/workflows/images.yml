@@ -360,9 +360,7 @@ jobs:
         if: steps.wasm-cache.outputs.cache-hit != 'true'
         working-directory: rust
         env:
-          CARGO_TARGET_DIR: /runner-toolcache/wasm-target
-          CARGO_HOME: /runner-toolcache/cargo
-          CARGO_BUILD_JOBS: 8
+          CARGO_BUILD_JOBS: 4
           CARGO_INCREMENTAL: 0
           RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo build --release --locked -p playmat-browser-ai-wasm --target wasm32-unknown-unknown
@@ -370,10 +368,10 @@ jobs:
         if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p .ci-cache/wasm
-          raw=/runner-toolcache/wasm-target/wasm32-unknown-unknown/release/playmat_browser_ai_wasm.wasm
+          raw=rust/target/wasm32-unknown-unknown/release/playmat_browser_ai_wasm.wasm
           out=.ci-cache/wasm/playmat_browser_ai.wasm
           echo "WASM raw size: $(stat -c %s "$raw") bytes"
-          if wasm-opt -O1 \
+          if command -v wasm-opt >/dev/null 2>&1 && wasm-opt -O1 \
               --enable-simd \
               --enable-bulk-memory \
               --enable-nontrapping-float-to-int \
