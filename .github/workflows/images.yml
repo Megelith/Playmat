@@ -346,6 +346,14 @@ jobs:
         with:
           path: .ci-cache/wasm
           key: wasm-ai-v3-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock', 'rust/crates/playmat-browser-ai-wasm/**', 'rust/crates/playmat-ai/src/**', 'rust/crates/playmat-engine/src/**', 'rust/crates/playmat-engine/cards/**', 'rust/crates/playmat-host/src/**', 'rust/crates/playmat-infer/src/**') }}
+      - name: Add swap for Rust WASM build
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo fallocate -l 8G /swapfile-rust
+          sudo chmod 600 /swapfile-rust
+          sudo mkswap /swapfile-rust
+          sudo swapon /swapfile-rust
+          free -h
       - name: Select Rust toolchain (wasm32)
         if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |
@@ -360,7 +368,7 @@ jobs:
         if: steps.wasm-cache.outputs.cache-hit != 'true'
         working-directory: rust
         env:
-          CARGO_BUILD_JOBS: 4
+          CARGO_BUILD_JOBS: 2
           CARGO_INCREMENTAL: 0
           RUSTFLAGS: "-C target-feature=+simd128"
         run: cargo build --release --locked -p playmat-browser-ai-wasm --target wasm32-unknown-unknown
