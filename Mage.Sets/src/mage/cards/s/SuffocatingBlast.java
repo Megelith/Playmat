@@ -25,8 +25,8 @@ public final class SuffocatingBlast extends CardImpl {
         this.getSpellAbility().addTarget(new TargetSpell());
         Effect effect = new DamageTargetEffect(3);
         effect.setText("and {this} deals 3 damage to target creature");
-        this.getSpellAbility().addEffect(effect);
         this.getSpellAbility().addTarget(new TargetCreaturePermanent());
+        this.getSpellAbility().addEffect(effect);
     }
 
     private SuffocatingBlast(final SuffocatingBlast card) {
