@@ -54,6 +54,43 @@ pub fn as_java(game: &Game) -> Option<Game> {
     Some(g)
 }
 
+/// Reverse attachment lookup built once per game view so permanent and player attachment queries stay O(1)
+/// instead of rescanning `game.battlefield` for each permanent or seat.
+struct AttachmentIndex {
+    by_host: HashMap<ObjId, Vec<ObjId>>,
+    by_player: HashMap<Seat, Vec<ObjId>>,
+}
+
+impl AttachmentIndex {
+    fn build(game: &Game) -> Self {
+        let mut by_host: HashMap<ObjId, Vec<ObjId>> = HashMap::new();
+        let mut by_player: HashMap<Seat, Vec<ObjId>> = HashMap::new();
+        for &a in game.battlefield.iter() {
+            if let Some(host) = game.attached(a) {
+                by_host.entry(host).or_default().push(a);
+            }
+            if let Some(seat) = game.attached_player(a) {
+                by_player.entry(seat).or_default().push(a);
+            }
+        }
+        for list in by_host.values_mut() {
+            list.sort_by_key(|a| game.obj(*a).attached_at);
+        }
+        for list in by_player.values_mut() {
+            list.sort_by_key(|a| game.obj(*a).attached_at);
+        }
+        Self { by_host, by_player }
+    }
+
+    fn attached_to(&self, host: ObjId) -> &[ObjId] {
+        self.by_host.get(&host).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn attached_to_player(&self, seat: Seat) -> &[ObjId] {
+        self.by_player.get(&seat).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 /// The view `seat`'s client gets of the game, as Java's `GameSessionPlayer.prepareGameView` builds it and `JsonCodec`
 /// writes it, with ids as decision-log references. `names` are the players' names, by seat.
 pub fn game_view(game: &Game, seat: Seat, names: &[&str]) -> Value {
@@ -61,8 +98,13 @@ pub fn game_view(game: &Game, seat: Seat, names: &[&str]) -> Value {
     if let Some(g) = as_java(game) {
         return game_view(&g, seat, names);
     }
+    let attachments = AttachmentIndex::build(game);
     let name = |s: Option<Seat>| s.and_then(|s| names.get(s)).map(|n| n.to_string()).unwrap_or_default();
-    let players: Vec<Value> = (0..game.seats()).map(|p| player_view(game, p, seat, names)).collect();
+    // Emit players in Java's table-order convention ([0, n-1, ..., 1]) so the client's `turnOrderAfter`
+    // (which walks backwards from `meIndex`) seats opponents clockwise matching `next_living_seat` (+1 mod n).
+    let n = game.seats();
+    let seat_order = std::iter::once(0).chain((1..n).rev());
+    let players: Vec<Value> = seat_order.map(|p| player_view(game, p, seat, names, &attachments)).collect();
     let mut v = json!({
         "players": players,
         "myPlayerId": format!("P{}", seat),
@@ -78,15 +120,15 @@ pub fn game_view(game: &Game, seat: Seat, names: &[&str]) -> Value {
         "rollbackTurnsAllowed": false,
         "attackOption": game.attack_option.as_str(),
         "rangeOfInfluence": "ALL",
-        "myHand": cards_view(game, &game.player(seat).hand),
+        "myHand": cards_view_named(game, &game.player(seat).hand, names),
         "myHelperEmblems": helper_emblems(game),
         "opponentHands": {},
         "watchedHands": {},
-        "stack": stack_view(game, names),
-        "exiles": exiles_view(game),
-        "combat": combat_view(game, names),
-        "revealed": revealed_view(game),
-        "lookedAt": looked_at_view(game, seat),
+        "stack": stack_view(game, names, &attachments),
+        "exiles": exiles_view(game, names),
+        "combat": combat_view(game, names, &attachments),
+        "revealed": revealed_view(game, names),
+        "lookedAt": looked_at_view(game, seat, names),
         "companion": companion_view(game, names),
     });
     // `GameSessionPlayer.prepareGameView`: what the priority player can play, to whoever makes their decisions
@@ -96,24 +138,24 @@ pub fn game_view(game: &Game, seat: Seat, names: &[&str]) -> Value {
     // `processControlledPlayers`: the hand of a player whose turn this one controls, as whole cards, by their name
     for (p, _) in game.controlled_by.iter().filter(|(p, c)| *c == seat && *p != seat) {
         let name = names.get(*p).map(|n| n.to_string()).unwrap_or_default();
-        v["opponentHands"][name] = cards_view(game, &game.player(*p).hand);
+        v["opponentHands"][name] = cards_view_named(game, &game.player(*p).hand, names);
     }
     // `watchedHands`: hands another player granted permission to see (`ADD_PERMISSION_TO_SEE_HAND_CARDS`)
     for (viewer, owner) in &game.watched_hands {
         if *viewer == seat && *owner != seat {
             let owner_name = names.get(*owner).map(|n| n.to_string()).unwrap_or_default();
-            v["watchedHands"][owner_name] = cards_view(game, &game.player(*owner).hand);
+            v["watchedHands"][owner_name] = cards_view_named(game, &game.player(*owner).hand, names);
         }
     }
-    face_down_exiles(game, seat, &mut v);
-    face_down_objects(game, seat, &mut v);
+    face_down_exiles(game, seat, names, &mut v);
+    face_down_objects(game, seat, names, &mut v);
     v
 }
 
 /// A face-down permanent or spell (`BecomesFaceDownCreatureEffect`, `CardView` with `showFaceDown`): to everyone a
 /// nameless 2/2 named for how it got there ("Morph", "Manifest"…), with only the face-down rules; to its controller
 /// (not in the combat view) "Morph: Name", the card as its other face (and, a permanent, as its original)
-fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
+fn face_down_objects(game: &Game, seat: Seat, names: &[&str], v: &mut Value) {
     let ids: Vec<ObjId> = game
         .battlefield
         .iter()
@@ -127,27 +169,26 @@ fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
     for id in ids {
         let o = game.obj(id);
         let Some(card) = o.face_up.clone() else { continue };
-        let kind = o.face_down_as.unwrap_or(crate::card::FaceDown::Morph).name();
+        let how = o.face_down_as.unwrap_or(crate::card::FaceDown::Morph);
+        let kind = how.name();
         let r = reference(game, id);
         let on_stack = o.zone == Zone::Stack;
         // the card as it is, for its controller: its view with the face-down def swapped back
         let mut real = game.clone();
         real.obj_mut(id).def = card.clone();
         // (a spell's other face has no id: "?"; a permanent's is the permanent's)
-        let face = card_view(&real, id, if on_stack { "?" } else { &r }, false);
-        let original = card_view(&real, id, &r, false);
-        // the face-down rules: its morph or disguise's "becomes a 2/2", then (a permanent) the infos
-        let mut rules: Vec<Value> = Vec::new();
-        if card.abilities.iter().any(|a| matches!(a, crate::card::AbilityDef::MorphAbility { .. })) {
-            rules.push(json!(
-                "{this} becomes a 2/2 face-down creature, with no text, no name, no subtypes, and no mana cost."
-            ));
-        }
+        let face = card_view(&real, id, if on_stack { "?" } else { &r }, false, names, None);
+        let original = card_view(&real, id, &r, false, names, None);
+        let has_morph_rule = card.abilities.iter().any(|a| matches!(a, crate::card::AbilityDef::MorphAbility { .. }));
+        let is_public_morph = matches!(how, crate::card::FaceDown::Morph | crate::card::FaceDown::Disguise);
+        // the face-down rules: its morph or disguise's "becomes a 2/2" (only to its controller when manifested or
+        // cloaked), then (a permanent) the infos
+        let mut info_rules: Vec<Value> = Vec::new();
         if !on_stack {
             for a in &o.def.abilities {
                 if let crate::card::AbilityDef::SimpleStaticAbility { effects, rule, .. } = a {
                     if effects.is_empty() && !rule.is_empty() {
-                        rules.push(json!(rule));
+                        info_rules.push(json!(rule));
                     }
                 }
             }
@@ -156,12 +197,19 @@ fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
             let Value::Object(m) = x else { return };
             let name = if own { format!("{kind}: {}", card.name) } else { kind.to_string() };
             let none = json!({"white": false, "blue": false, "black": false, "red": false, "green": false});
+            let mut rules: Vec<Value> = Vec::new();
+            if has_morph_rule && (own || is_public_morph) {
+                rules.push(json!(
+                    "{this} becomes a 2/2 face-down creature, with no text, no name, no subtypes, and no mana cost."
+                ));
+            }
+            rules.extend(info_rules.iter().cloned());
             for (k, val) in [
                 ("name", json!(name)),
                 ("displayName", json!(name)),
                 ("displayFullName", json!(name)),
                 ("alternateName", json!(if own { card.name.as_str() } else { kind })),
-                ("rules", Value::Array(rules.clone())),
+                ("rules", Value::Array(rules)),
                 ("cardTypes", json!(["CREATURE"])),
                 ("subTypes", json!([])),
                 ("superTypes", json!([])),
@@ -228,9 +276,8 @@ fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
                 m.insert("mageObjectType".into(), json!("CARD"));
             }
             if !on_stack {
-                let how = o.face_down_as.unwrap_or(crate::card::FaceDown::Morph);
                 // a manifested or cloaked card with morph (disguise) is morphed (disguised) too, to be turned up
-                // for that cost (`ManifestEffect`'s `setMorphed`, `setDisguised`)
+                // for that cost (`ManifestEffect`'s `setMorphed`, `setDisguised`), but only visible to its controller
                 let morph = card.abilities.iter().find_map(|a| match a {
                     crate::card::AbilityDef::MorphAbility { disguise, .. } => Some(*disguise),
                     _ => None,
@@ -243,7 +290,7 @@ fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
                 ] {
                     let also = match (f, morph) {
                         (crate::card::FaceDown::Morph, Some(false)) | (crate::card::FaceDown::Disguise, Some(true)) => {
-                            matches!(how, crate::card::FaceDown::Manifest | crate::card::FaceDown::Cloak)
+                            own && matches!(how, crate::card::FaceDown::Manifest | crate::card::FaceDown::Cloak)
                         }
                         _ => false,
                     };
@@ -282,15 +329,20 @@ fn face_down_objects(game: &Game, seat: Seat, v: &mut Value) {
 
 const FORETOLD: &str = r#"{"rules":[],"power":"","toughness":"","loyalty":"","defense":"","startingLoyalty":"","startingDefense":"","cardTypes":[],"subTypes":[],"superTypes":[],"color":{"white":false,"blue":false,"black":false,"red":false,"green":false},"frameColor":{"white":false,"blue":false,"black":false,"red":false,"green":false},"frameStyle":"M15_NORMAL","manaCostLeftStr":[],"manaCostRightStr":[],"manaValue":0,"rarity":"SPECIAL","mageObjectType":"CARD","isAbility":false,"isToken":false,"imageFileName":"Foretell","imageNumber":1,"extraDeckCard":false,"transformable":false,"transformed":false,"backFace":false,"flipCard":false,"faceDown":true,"isSplitCard":false,"isDoubleFacedCard":false,"artRect":"NORMAL","paid":false,"controlledByOwner":true,"rotate":false,"hideInfo":false,"canAttack":false,"canBlock":false,"inViewerOnly":false,"cardIcons":[],"originalIsCopy":false,"expansionSetCode":"XMAGE","cardNumber":"0","usesVariousArt":false,"gameObject":true,"isChoosable":false,"isSelected":false,"playableStats":{"basicManaAbilities":[],"basicPlayAbilities":[],"basicCastAbilities":[],"other":[]}}"#;
 
-/// Foretold cards exiled face down (`ForetellAbility`): "Foretell" to everyone, and to their owner "Foretell: Name"
-/// with the card as its other face
-fn face_down_exiles(game: &Game, seat: Seat, v: &mut Value) {
-    for id in game.exile.iter().copied().filter(|c| game.obj(*c).foretold_turn.is_some()) {
+/// Cards exiled face down (foretold, `exiled_face_down`, or `face_down`): masked for everyone who may not inspect
+/// them (owner for foretold; permitted `may_play_now` seat for non-foretell face-down exiles).
+fn face_down_exiles(game: &Game, seat: Seat, names: &[&str], v: &mut Value) {
+    for id in game.exile.iter().copied().filter(|c| {
+        let o = game.obj(*c);
+        o.foretold_turn.is_some() || o.exiled_face_down || o.face_down
+    }) {
         let o = game.obj(id);
         let r = reference(game, id);
+        let is_foretold = o.foretold_turn.is_some();
+        let label = if is_foretold { "Foretell" } else { "Face Down" };
         let mut card: Value = serde_json::from_str(FORETOLD).unwrap_or_default();
-        let own = o.owner == seat;
-        let name = if own { format!("Foretell: {}", o.def.name) } else { "Foretell".to_string() };
+        let can_see = if is_foretold { o.owner == seat } else { game.may_play_now(id, seat) };
+        let name = if can_see { format!("{label}: {}", o.def.name) } else { label.to_string() };
         for (k, x) in [
             ("cardId", json!(r)),
             ("id", json!(r)),
@@ -299,13 +351,14 @@ fn face_down_exiles(game: &Game, seat: Seat, v: &mut Value) {
             ("name", json!(name)),
             ("displayName", json!(name)),
             ("displayFullName", json!(name)),
-            ("alternateName", json!(if own { o.def.name.as_str() } else { "Foretell" })),
+            ("alternateName", json!(if can_see { o.def.name.as_str() } else { label })),
+            ("imageFileName", json!(if is_foretold { "Foretell" } else { "Morph" })),
         ] {
             card[k] = x;
         }
-        if own {
+        if can_see {
             card["transformable"] = json!(true);
-            card["secondCardFace"] = card_view(game, id, &r, false);
+            card["secondCardFace"] = card_view(game, id, &r, false, names, None);
         }
         let put = |zone: &mut Value| {
             if let Some(Value::Object(m)) = Some(zone).filter(|z| z.get(&r).is_some()) {
@@ -490,7 +543,7 @@ fn can_play_objects(game: &Game, seat: Seat) -> Value {
 /// it leaves, for it, its impulse draws), per prepared permanent and per player's adventures. Java keeps its zones in
 /// a `HashMap` by random ids, so `compare` puts both sides' in one order and drops the empty ones (and the main zone
 /// isn't always first).
-fn exiles_view(game: &Game) -> Value {
+fn exiles_view(game: &Game, names: &[&str]) -> Value {
     let mut zones: Vec<(String, Vec<ObjId>)> = vec![(String::new(), Vec::new())];
     for id in crate::replay::exile_order(game) {
         let o = game.obj(id);
@@ -517,7 +570,7 @@ fn exiles_view(game: &Game) -> Value {
             None => zones.push((key, vec![id])),
         }
     }
-    Value::Array(zones.iter().map(|(_, ids)| cards_view(game, ids)).collect())
+    Value::Array(zones.iter().map(|(_, ids)| cards_view_named(game, ids, names)).collect())
 }
 
 /// Exile zones in one order to compare, by their cards, the empty ones left out (Java's order is its `HashMap`'s)
@@ -550,7 +603,7 @@ fn phase_of(step: Step) -> &'static str {
 
 /// `GameView.lookedAt` (`LookedAtView`): what this seat looked at, each titled as a reveal is (Mishra's Bauble's by
 /// its id name alone), its cards as `SimpleCardView`s
-fn looked_at_view(game: &Game, seat: Seat) -> Vec<Value> {
+fn looked_at_view(game: &Game, seat: Seat, names: &[&str]) -> Vec<Value> {
     let stack = view_stack(game);
     game.looked_at
         .iter()
@@ -570,7 +623,7 @@ fn looked_at_view(game: &Game, seat: Seat) -> Vec<Value> {
             let mut cards = Map::new();
             for c in &l.cards {
                 let rf = reference(game, *c);
-                let mut v = card_view(game, *c, &rf, true);
+                let mut v = card_view(game, *c, &rf, true, names, None);
                 v["zone"] = json!(zone_name(game.obj(*c).zone));
                 cards.insert(rf, v);
             }
@@ -581,7 +634,7 @@ fn looked_at_view(game: &Game, seat: Seat) -> Vec<Value> {
 
 /// `GameView.revealed` (`RevealedView`): each reveal titled by its source's id name and zone change count
 /// (`CardUtil.createObjectRelatedWindowTitle`), its cards with the zones they were revealed from
-fn revealed_view(game: &Game) -> Vec<Value> {
+fn revealed_view(game: &Game, names: &[&str]) -> Vec<Value> {
     let stack = view_stack(game);
     game.revealed
         .iter()
@@ -597,7 +650,7 @@ fn revealed_view(game: &Game) -> Vec<Value> {
             let mut cards = Map::new();
             for (c, zone) in &r.cards {
                 let rf = reference(game, *c);
-                let mut v = card_view(game, *c, &rf, true);
+                let mut v = card_view(game, *c, &rf, true, names, None);
                 v["zone"] = json!(zone_name(*zone));
                 cards.insert(rf, v);
             }
@@ -620,7 +673,7 @@ fn zone_name(z: Zone) -> &'static str {
 }
 
 /// `PlayerView`: seat `p` as `viewer` sees it
-fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
+fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str], attachments: &AttachmentIndex) -> Value {
     let pl = game.player(p);
     let exile = crate::replay::exile_order(game);
     let mut pool = pl.mana_pool;
@@ -630,10 +683,8 @@ fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
         }
         pool.colorless += m.colorless;
     }
-    let mut player_attached: Vec<ObjId> =
-        game.battlefield.iter().copied().filter(|a| game.attached_player(*a) == Some(p)).collect();
-    player_attached.sort_by_key(|a| game.obj(*a).attached_at);
-    let player_attachments: Vec<Value> = player_attached.iter().map(|a| json!(reference(game, *a))).collect();
+    let player_attachments: Vec<Value> =
+        attachments.attached_to_player(p).iter().map(|a| json!(reference(game, *a))).collect();
     let mut player = json!({
         "playerId": format!("P{}", p),
         "name": names.get(p).copied().unwrap_or(""),
@@ -652,11 +703,11 @@ fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
             "white": pool.colored[0], "blue": pool.colored[1], "black": pool.colored[2],
             "red": pool.colored[3], "green": pool.colored[4], "colorless": pool.colorless,
         },
-        "battlefield": battlefield_view(game, p, viewer, names),
-        "graveyard": cards_view(game, &pl.graveyard),
-        "exile": cards_view(game, &exile.iter().copied().filter(|c| game.obj(*c).owner == p).collect::<Vec<_>>()),
+        "battlefield": battlefield_view(game, p, viewer, names, attachments),
+        "graveyard": cards_view_named(game, &pl.graveyard, names),
+        "exile": cards_view_named(game, &exile.iter().copied().filter(|c| game.obj(*c).owner == p).collect::<Vec<_>>(), names),
         "attachments": player_attachments,
-        "commandList": command_view(game, p),
+        "commandList": command_view(game, p, names),
         "designationNames": [],
         "helperCards": {},
         "sideboard": {},
@@ -666,8 +717,8 @@ fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
         "passedUntilStackResolved": false,
         "passedAllTurns": false,
         "passedUntilEndStepBeforeMyTurn": false,
-        "monarch": false,
-        "initiative": false,
+        "monarch": game.monarch == Some(p),
+        "initiative": game.initiative == Some(p),
     });
     if p == viewer {
         let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -699,7 +750,37 @@ fn player_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
         }
         player["libraryCards"] = json!(counts);
     }
+    if let Some(&top) = pl.library.first() {
+        if can_see_top_card(game, p, viewer) {
+            let r = reference(game, top);
+            player["topCard"] = card_view(game, top, &r, true, names, Some(attachments));
+        }
+    }
     player
+}
+
+/// Whether `viewer` may see the top card of `owner`'s library via static effects such as
+/// `PlayWithTheTopCardRevealedEffect` (`Conspicuous Snoop`, `Courser of Kruphix`, `Future Sight`, `Lantern of Insight`)
+/// or `LookAtTopCardOfLibraryAnyTimeEffect` (`Bolas's Citadel`, `Mystic Forge`, `Augur of Autumn`).
+fn can_see_top_card(game: &Game, owner: Seat, viewer: Seat) -> bool {
+    use crate::card::EffectDef;
+    game.any_static(|g, src, e| {
+        let ctrl = g.obj(src).controller;
+        let mut inner = e;
+        while let EffectDef::ConditionalContinuousEffect { effect, condition }
+        | EffectDef::ConditionalAsThoughEffect { effect, condition } = inner
+        {
+            if !g.condition_holds(Some(condition), ctrl, src) {
+                return false;
+            }
+            inner = effect.as_ref();
+        }
+        match inner {
+            EffectDef::PlayWithTheTopCardRevealedEffect { all } => *all || ctrl == owner,
+            EffectDef::LookAtTopCardOfLibraryAnyTimeEffect => viewer == owner && ctrl == owner,
+            _ => false,
+        }
+    })
 }
 
 /// A card view's printing (and its other face's, which shares it): set code, collector number, image number
@@ -720,17 +801,28 @@ fn set_printing(v: &mut Value, set: &str, number: &str, image: Option<u32>) {
 
 /// A zone's cards (`CardsView`), by reference
 pub fn cards_view(game: &Game, ids: &[ObjId]) -> Value {
+    cards_view_named(game, ids, &[])
+}
+
+fn cards_view_named(game: &Game, ids: &[ObjId], names: &[&str]) -> Value {
     let mut m = Map::new();
     for id in ids {
         let r = reference(game, *id);
-        m.insert(r.clone(), card_view(game, *id, &r, true));
+        m.insert(r.clone(), card_view(game, *id, &r, true, names, None));
     }
     Value::Object(m)
 }
 
 /// `CardView`: the card's template with its reference, owner and controller (`game_object`: built from the game,
 /// not from the card alone, as `original` is)
-fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
+fn card_view(
+    game: &Game,
+    id: ObjId,
+    r: &str,
+    game_object: bool,
+    names: &[&str],
+    attachments: Option<&AttachmentIndex>,
+) -> Value {
     let o = game.obj(id);
     // on the battlefield, the face it's on as a permanent (`PermanentView`): an adventurer without its adventure, an
     // MDFC's played face
@@ -753,7 +845,7 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
         })
         .or_else(|| templates().get(&o.def.name).cloned())
         .or_else(|| if game_object { room_view(game, id) } else { room_card(game, id) })
-        .unwrap_or_else(|| json!({"name": o.def.name}));
+        .unwrap_or_else(|| if o.token { synthetic_token_view(game, id) } else { json!({"name": o.def.name}) });
     place_ids(&mut v, r, &format!("P{}", o.owner), &format!("P{}", o.controller), game_object);
     // the printing the card is in its deck as (a hosted game's deck): its picture
     if let (false, Some((set, number, image))) = (o.token, game.printing(id)) {
@@ -808,6 +900,11 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
             rules.push(json!(HINT_START));
             rules.extend(hints.iter().map(|h| json!(h)));
         }
+        let restricts = if game_object && o.zone == Zone::Battlefield {
+            restriction_hints(game, id, attachments)
+        } else {
+            Vec::new()
+        };
         if let Some(Value::Array(rules)) = m.get_mut("rules") {
             if !hints.is_empty() {
                 rules.push(json!(HINT_START));
@@ -816,12 +913,50 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
             // a permanent's info comes after its hints, then its restrictions (`PermanentImpl.getRules`)
             if game_object && o.zone == Zone::Battlefield {
                 rules.extend(o.info.iter().map(|(_, l)| json!(l)));
-                let restricts = restriction_hints(game, id);
                 if !restricts.is_empty() {
                     if !rules.iter().any(|r| r.as_str().is_some_and(|t| t.contains(HINT_START))) {
                         rules.push(json!(HINT_START));
                     }
-                    rules.extend(restricts.into_iter().map(Value::String));
+                    rules.extend(restricts.iter().cloned().map(Value::String));
+                }
+            }
+        }
+        // `CommanderInfoWatcher`: cast count from command zone and combat damage dealt per victim player.
+        if game_object && o.is_commander && game.commander_rules.enabled {
+            let cmdr_label = if o.is_signature_spell {
+                "Signature Spell"
+            } else if game.commander_rules.is_oathbreaker {
+                "Oathbreaker"
+            } else {
+                "Commander"
+            };
+            let casts = game.player(o.owner).commander_casts.iter().find(|(c, _)| *c == id).map_or(0, |(_, n)| *n);
+            let cast_line = if casts > 0 {
+                format!(
+                    "<b>{cmdr_label}</b> {casts} {} played from the command zone.",
+                    if casts == 1 { "time" } else { "times" }
+                )
+            } else {
+                format!("<b>{cmdr_label}</b>")
+            };
+            let mut extra = vec![cast_line];
+            if game.commander_rules.check_commander_damage {
+                for victim in 0..game.seats() {
+                    if let Some(&(_, dmg)) = game.player(victim).commander_damage.iter().find(|(c, _)| *c == id) {
+                        if dmg > 0 {
+                            let victim_name = names.get(victim).copied().unwrap_or("");
+                            extra.push(format!("<b>{cmdr_label}</b> did {dmg} combat damage to player {victim_name}."));
+                        }
+                    }
+                }
+            }
+            let entry = m.entry("rules".to_string()).or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(rules) = entry {
+                for line in extra {
+                    let v = Value::String(line);
+                    if !rules.contains(&v) {
+                        rules.push(v);
+                    }
                 }
             }
         }
@@ -839,6 +974,27 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
         if game_object && o.zone != Zone::Battlefield {
             land_frame(game, id, m);
             cda_power(game, id, m);
+            if matches!(o.zone, Zone::Hand | Zone::Command | Zone::Exile | Zone::Graveyard)
+                && !o.face_down
+                && !o.def.is(CardType::Land)
+                && !o.def.cost.unpayable
+                && !(o.def.cost.is_empty() && o.def.cost.text.is_empty())
+            {
+                let effective = crate::rules::modified_cost_of(game, o.controller, id, &o.def, o.def.cost.clone());
+                if !effective.same_cost(&o.def.cost) {
+                    let base_mv = o.def.cost.mana_value();
+                    let eff_mv = effective.mana_value();
+                    let change = if eff_mv < base_mv {
+                        "reduced"
+                    } else if eff_mv > base_mv {
+                        "increased"
+                    } else {
+                        "changed"
+                    };
+                    m.insert("modifiedManaCostStr".into(), json!(effective.to_symbols()));
+                    m.insert("costChange".into(), json!(change));
+                }
+            }
         }
         if game_object && o.zone == Zone::Battlefield {
             characteristics(game, id, m);
@@ -865,7 +1021,7 @@ fn card_view(game: &Game, id: ObjId, r: &str, game_object: bool) -> Value {
                 icons.push(x_icon(o.cast_x));
             }
             // (`CardView`: its restriction and requirement hints, sorted, as one icon)
-            let mut restricts: Vec<String> = restriction_hints(game, id)
+            let mut restricts: Vec<String> = restricts
                 .iter()
                 .map(|r| r.replace("ICON_RESTRICT", "").replace("ICON_REQUIRE", "").trim().to_string())
                 .collect();
@@ -1542,7 +1698,7 @@ fn day_night_hint(game: &Game) -> String {
 }
 
 /// The combat groups (`CombatGroupView`), an attacker each, with its blockers: permanents' views for no player
-fn combat_view(game: &Game, names: &[&str]) -> Value {
+fn combat_view(game: &Game, names: &[&str], attachments: &AttachmentIndex) -> Value {
     let nobody = Seat::MAX;
     // the groups in the order they attacked; any attacker not in one after them
     let mut order: Vec<&crate::state::CombatGroup> = game.combat_groups.iter().collect();
@@ -1575,12 +1731,12 @@ fn combat_view(game: &Game, names: &[&str]) -> Value {
         let mut attackers = Map::new();
         if here {
             let r = reference(game, id);
-            attackers.insert(r.clone(), permanent_view(game, id, &r, nobody, names));
+            attackers.insert(r.clone(), permanent_view(game, id, &r, nobody, names, attachments));
         }
         let mut blockers_view = Map::new();
         for b in blockers.iter().copied().filter(|b| game.obj(*b).zone == Zone::Battlefield) {
             let r = reference(game, b);
-            blockers_view.insert(r.clone(), permanent_view(game, b, &r, nobody, names));
+            blockers_view.insert(r.clone(), permanent_view(game, b, &r, nobody, names, attachments));
         }
         groups.push(json!({
             "attackers": attackers,
@@ -1595,7 +1751,7 @@ fn combat_view(game: &Game, names: &[&str]) -> Value {
 
 /// The stack (`GameView`'s `stack`), by reference from the top: spells as their cards (`SpellView`), abilities as
 /// `StackAbilityView`s with their source's view
-fn stack_view(game: &Game, names: &[&str]) -> Value {
+fn stack_view(game: &Game, names: &[&str], attachments: &AttachmentIndex) -> Value {
     let mut out = Map::new();
     for (i, (item, at)) in view_stack(game).into_iter().rev().enumerate() {
         let r = format!("S{}", i);
@@ -1677,7 +1833,7 @@ fn stack_view(game: &Game, names: &[&str]) -> Value {
         let targets = declared.then_some(targets);
         let v = if item.ability.is_none() && item.delayed.is_none() {
             // a spell: its card's view
-            let mut v = card_view(game, item.card, &r, true);
+            let mut v = card_view(game, item.card, &r, true, names, Some(attachments));
             if let Value::Object(m) = &mut v {
                 m.insert("cardId".into(), json!("?"));
                 m.insert("mageObjectType".into(), json!("SPELL"));
@@ -1734,7 +1890,7 @@ fn stack_view(game: &Game, names: &[&str]) -> Value {
                 }
                 r => r,
             };
-            let mut source = card_view(game, item.card, &source_ref, true);
+            let mut source = card_view(game, item.card, &source_ref, true, names, Some(attachments));
             source["mageObjectType"] = json!(kind);
             // (a permanent's card view: `CardView(Permanent)`)
             // (a permanent's, or its last known one's: a token gone)
@@ -1811,7 +1967,7 @@ fn stack_view(game: &Game, names: &[&str]) -> Value {
 
 /// The restriction hints of a permanent (`PermanentImpl.getRules`): what its restriction effects stop it from
 /// doing, with their source, sorted
-fn restriction_hints(game: &Game, id: ObjId) -> Vec<String> {
+fn restriction_hints(game: &Game, id: ObjId, attachments: Option<&AttachmentIndex>) -> Vec<String> {
     use crate::card::{AbilityDef as A, EffectDef as E};
     if game.step.is_none() {
         return Vec::new();
@@ -1841,13 +1997,25 @@ fn restriction_hints(game: &Game, id: ObjId) -> Vec<String> {
             }
         }
     }
-    for src in game.battlefield.iter().copied().filter(|s| game.attached(*s) == Some(id)) {
+    let mut check_attached = |src: ObjId| {
         for a in &game.obj(src).def.abilities {
             if let A::SimpleStaticAbility { effects, .. } = a {
                 if effects.iter().any(|e| matches!(e, E::CantAttackBlockAttachedEffect)) {
                     out.push(format!("ICON_RESTRICTCan't attack ({})", id_name(src)));
                     out.push(format!("ICON_RESTRICTCan't block ({})", id_name(src)));
                 }
+            }
+        }
+    };
+    match attachments {
+        Some(index) => {
+            for &src in index.attached_to(id) {
+                check_attached(src);
+            }
+        }
+        None => {
+            for src in game.battlefield.iter().copied().filter(|s| game.attached(*s) == Some(id)) {
+                check_attached(src);
             }
         }
     }
@@ -2152,7 +2320,7 @@ fn companion_view(game: &Game, names: &[&str]) -> Vec<Value> {
                 let player_name = names.get(s).copied().unwrap_or("");
                 out.push(json!({
                     "name": format!("Companion - {player_name}"),
-                    "cards": cards_view(game, &[cid]),
+                    "cards": cards_view_named(game, &[cid], names),
                 }));
             }
         }
@@ -2161,7 +2329,7 @@ fn companion_view(game: &Game, names: &[&str]) -> Vec<Value> {
 }
 
 /// `PlayerView.commandList`: the commanders (`CommanderView`), dungeons (`DungeonView`), and emblems (`EmblemView`) seat `p` controls
-fn command_view(game: &Game, p: Seat) -> Vec<Value> {
+fn command_view(game: &Game, p: Seat, names: &[&str]) -> Vec<Value> {
     game.command
         .iter()
         .enumerate()
@@ -2172,7 +2340,7 @@ fn command_view(game: &Game, p: Seat) -> Vec<Value> {
             // a commander (`CommanderView` extends `CardView`)
             if o.is_commander {
                 let r = format!("C{}", i);
-                let mut v = card_view(game, *c, &r, true);
+                let mut v = card_view(game, *c, &r, true, names, None);
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("mageObjectType".into(), json!("COMMANDER"));
                     obj.insert("isCommander".into(), json!(true));
@@ -2280,6 +2448,98 @@ fn helper_emblems(game: &Game) -> Value {
 
 const HELPER_EMBLEM: &str = r#"{"name":"Helper Emblem","displayName":"Helper Emblem","displayFullName":"Helper Emblem","rules":[],"power":"","toughness":"","loyalty":"","defense":"","startingLoyalty":"","startingDefense":"","cardTypes":[],"subTypes":[],"superTypes":[],"color":{"white":false,"blue":false,"black":false,"red":false,"green":false},"frameColor":{"white":false,"blue":false,"black":false,"red":false,"green":false},"frameStyle":"M15_NORMAL","manaCostLeftStr":[],"manaCostRightStr":[],"manaValue":0,"rarity":"SPECIAL","mageObjectType":"EMBLEM","isAbility":false,"isToken":false,"imageFileName":"","imageNumber":1,"extraDeckCard":false,"transformable":false,"transformed":false,"backFace":false,"flipCard":false,"faceDown":false,"isSplitCard":false,"isDoubleFacedCard":false,"artRect":"NORMAL","paid":false,"controlledByOwner":true,"rotate":false,"hideInfo":false,"canAttack":false,"canBlock":false,"inViewerOnly":false,"cardIcons":[],"originalIsCopy":false,"id":"?","expansionSetCode":"XMAGE","cardNumber":"","usesVariousArt":false,"gameObject":true,"isChoosable":false,"isSelected":false,"playableStats":{"basicManaAbilities":[],"basicPlayAbilities":[],"basicCastAbilities":[],"other":[]}}"#;
 
+/// Fallback view for a token whose class isn't present in `views.json.gz`, so it still carries its types, stats,
+/// colors, and image lookup metadata instead of collapsing into a blank non-creature permanent.
+fn synthetic_token_view(game: &Game, id: ObjId) -> Value {
+    let o = game.obj(id);
+    let base = o.printed_def.as_ref().unwrap_or(&o.def);
+    let set = o.token_image.as_ref().map(|(_, s, _)| s.as_str()).filter(|s| !s.is_empty()).unwrap_or(base.set.as_str());
+    let img_name = base.name.strip_suffix(" Token").unwrap_or(&base.name);
+    let types: Vec<&str> = base
+        .types
+        .iter()
+        .map(|t| match t {
+            CardType::Artifact => "ARTIFACT",
+            CardType::Battle => "BATTLE",
+            CardType::Creature => "CREATURE",
+            CardType::Enchantment => "ENCHANTMENT",
+            CardType::Instant => "INSTANT",
+            CardType::Kindred => "KINDRED",
+            CardType::Land => "LAND",
+            CardType::Planeswalker => "PLANESWALKER",
+            CardType::Sorcery => "SORCERY",
+        })
+        .collect();
+    let colors = json!({
+        "white": base.colors.contains(&crate::card::Color::W),
+        "blue": base.colors.contains(&crate::card::Color::U),
+        "black": base.colors.contains(&crate::card::Color::B),
+        "red": base.colors.contains(&crate::card::Color::R),
+        "green": base.colors.contains(&crate::card::Color::G),
+    });
+    let is_creature = base.types.contains(&CardType::Creature);
+    let power = if is_creature { base.power.to_string() } else { String::new() };
+    let toughness = if is_creature { base.toughness.to_string() } else { String::new() };
+    let mut v = json!({
+        "name": base.name,
+        "displayName": base.name,
+        "displayFullName": base.name,
+        "rules": [],
+        "power": power,
+        "toughness": toughness,
+        "loyalty": "",
+        "defense": "",
+        "startingLoyalty": "",
+        "startingDefense": "",
+        "cardTypes": types,
+        "subTypes": base.subtypes,
+        "superTypes": base.supertypes,
+        "color": colors,
+        "frameColor": colors,
+        "frameStyle": "M15_NORMAL",
+        "manaCostLeftStr": [],
+        "manaCostRightStr": [],
+        "manaValue": 0,
+        "rarity": "SPECIAL",
+        "mageObjectType": "TOKEN",
+        "isAbility": false,
+        "isToken": true,
+    });
+    if let Value::Object(m) = &mut v {
+        m.insert("imageFileName".into(), json!(img_name));
+        m.insert("imageNumber".into(), json!(0));
+        m.insert("expansionSetCode".into(), json!(set));
+        m.insert("cardNumber".into(), json!(""));
+        m.insert("usesVariousArt".into(), json!(false));
+        m.insert("extraDeckCard".into(), json!(false));
+        m.insert("transformable".into(), json!(false));
+        m.insert("transformed".into(), json!(false));
+        m.insert("backFace".into(), json!(false));
+        m.insert("flipCard".into(), json!(false));
+        m.insert("faceDown".into(), json!(false));
+        m.insert("isSplitCard".into(), json!(false));
+        m.insert("isDoubleFacedCard".into(), json!(false));
+        m.insert("artRect".into(), json!("NORMAL"));
+        m.insert("paid".into(), json!(false));
+        m.insert("controlledByOwner".into(), json!(o.controller == o.owner));
+        m.insert("rotate".into(), json!(false));
+        m.insert("hideInfo".into(), json!(false));
+        m.insert("canAttack".into(), json!(false));
+        m.insert("canBlock".into(), json!(false));
+        m.insert("inViewerOnly".into(), json!(false));
+        m.insert("cardIcons".into(), json!([]));
+        m.insert("originalIsCopy".into(), json!(false));
+        m.insert("gameObject".into(), json!(true));
+        m.insert("isChoosable".into(), json!(false));
+        m.insert("isSelected".into(), json!(false));
+        m.insert(
+            "playableStats".into(),
+            json!({"basicManaAbilities": [], "basicPlayAbilities": [], "basicCastAbilities": [], "other": []}),
+        );
+    }
+    v
+}
+
 /// A token made from a token class: its class's view, with the image the random pick took (`TokenImpl`)
 fn token_view(game: &Game, id: ObjId) -> Option<Value> {
     let o = game.obj(id);
@@ -2324,7 +2584,7 @@ fn token_view(game: &Game, id: ObjId) -> Option<Value> {
 }
 
 /// A player's permanents (`PermanentView`), by reference
-fn battlefield_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value {
+fn battlefield_view(game: &Game, p: Seat, viewer: Seat, names: &[&str], attachments: &AttachmentIndex) -> Value {
     let mut m = Map::new();
     for id in game.all_permanents() {
         // an attachment shows with what it's attached to (`PlayerView.showInBattlefield`)
@@ -2334,7 +2594,7 @@ fn battlefield_view(game: &Game, p: Seat, viewer: Seat, names: &[&str]) -> Value
         };
         if shown_by == p {
             let r = reference(game, id);
-            m.insert(r.clone(), permanent_view(game, id, &r, viewer, names));
+            m.insert(r.clone(), permanent_view(game, id, &r, viewer, names, attachments));
         }
     }
     Value::Object(m)
@@ -2361,9 +2621,16 @@ fn permanent_info(game: &Game, id: ObjId, names: &[&str], m: &mut Map<String, Va
 
 /// `PermanentView`: the card's view as a permanent, with its state, and (for its controller, or a token) the card
 /// it was printed as
-fn permanent_view(game: &Game, id: ObjId, r: &str, viewer: Seat, names: &[&str]) -> Value {
+fn permanent_view(
+    game: &Game,
+    id: ObjId,
+    r: &str,
+    viewer: Seat,
+    names: &[&str],
+    attachments: &AttachmentIndex,
+) -> Value {
     let o = game.obj(id);
-    let mut v = card_view(game, id, r, true);
+    let mut v = card_view(game, id, r, true, names, Some(attachments));
     let controlled = o.controller == viewer;
     let Value::Object(m) = &mut v else { return v };
     // its info lines after the chosen color's, in the order of Java's `HashMap` of them: the protector, prepared
@@ -2379,10 +2646,8 @@ fn permanent_view(game: &Game, id: ObjId, r: &str, viewer: Seat, names: &[&str])
     );
     m.insert("damage".into(), json!(o.damage));
     // what's attached to it, in the order they were attached (`Permanent.getAttachments`), and what it's attached to
-    let mut attached: Vec<ObjId> = game.battlefield.iter().copied().filter(|a| game.attached(*a) == Some(id)).collect();
-    attached.sort_by_key(|a| game.obj(*a).attached_at);
-    let attachments: Vec<Value> = attached.iter().map(|a| json!(reference(game, *a))).collect();
-    m.insert("attachments".into(), Value::Array(attachments));
+    let attached_refs: Vec<Value> = attachments.attached_to(id).iter().map(|a| json!(reference(game, *a))).collect();
+    m.insert("attachments".into(), Value::Array(attached_refs));
     if let Some(to) = game.attached(id) {
         m.insert("attachedTo".into(), json!(reference(game, to)));
     } else if let Some(seat) = game.attached_player(id) {
@@ -2407,7 +2672,7 @@ fn permanent_view(game: &Game, id: ObjId, r: &str, viewer: Seat, names: &[&str])
             m.insert(k.into(), x);
         }
         m.insert("mageObjectType".into(), json!("TOKEN"));
-        let mut original = card_view(game, id, r, false);
+        let mut original = card_view(game, id, r, false, names, None);
         if let Value::Object(x) = &mut original {
             for k in
                 ["originalPower", "originalToughness", "originalColorIdentity", "ownerId", "controllerId", "cardId"]
@@ -2435,7 +2700,7 @@ fn permanent_view(game: &Game, id: ObjId, r: &str, viewer: Seat, names: &[&str])
         }
         m.insert("original".into(), original);
     } else if controlled {
-        let mut original = card_view(game, id, r, false);
+        let mut original = card_view(game, id, r, false, names, None);
         // (its card counts a characteristic-defining power too, as last counted before it entered: Java doesn't
         // count it again on the battlefield, and the others are as they were unless one came or went since)
         if let (Value::Object(x), true) = (&mut original, cda_counts_creatures(&o.def)) {
@@ -2504,6 +2769,8 @@ pub const IGNORED: &[(&str, &str)] = &[
         "the deck's sideboard: the decision log doesn't place its cards (every id is `?`), and play doesn't change it",
     ),
     ("libraryCards", "added after the recorded Java views"),
+    ("costChange", "added after the recorded Java views"),
+    ("modifiedManaCostStr", "added after the recorded Java views"),
 ];
 
 /// One field that differs: its path (`players[0].battlefield{B3}.tapped`), Java's value and the engine's.
@@ -2688,8 +2955,9 @@ mod tests {
         let opp_card = game.create_obj(db.get("Island").unwrap(), 1, crate::state::Zone::Library);
         game.player_mut(1).library.push(opp_card);
 
-        let own = player_view(&game, 0, 0, &["A", "B"]);
-        let opp = player_view(&game, 1, 0, &["A", "B"]);
+        let att = AttachmentIndex::build(&game);
+        let own = player_view(&game, 0, 0, &["A", "B"], &att);
+        let opp = player_view(&game, 1, 0, &["A", "B"], &att);
         assert_eq!(own["libraryCount"], 3);
         assert_eq!(own["libraryCards"], json!({"Forest": 2, "Lightning Bolt": 1, "Mountain": 1}));
         assert!(opp.get("libraryCards").is_none());
@@ -2710,5 +2978,567 @@ mod tests {
             .collect();
         missing.sort();
         assert!(missing.is_empty(), "{} cards have no view template: {:?}", missing.len(), missing);
+    }
+
+    #[test]
+    fn four_player_game_view_lists_players_in_clockwise_table_order() {
+        let game = crate::state::Game::new(4, 1);
+        let names = ["P0", "P1", "P2", "P3"];
+        let v = game_view(&game, 0, &names);
+        let ids: Vec<&str> = v["players"].as_array().unwrap().iter().map(|p| p["playerId"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["P0", "P3", "P2", "P1"]);
+        // Mirror Mage.Web.Client boardModel.ts turnOrderAfter(players, meIndex)
+        for me in 0..4 {
+            let me_id = format!("P{me}");
+            let me_idx = ids.iter().position(|id| *id == me_id).unwrap();
+            let after: Vec<&str> = (1..4).map(|step| ids[(me_idx + 4 - step) % 4]).collect();
+            let expected: Vec<String> = (1..4).map(|step| format!("P{}", (me + step) % 4)).collect();
+            assert_eq!(after, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn commander_view_includes_cast_count_and_combat_damage_lines() {
+        let db = crate::cards();
+        let mut game = crate::state::Game::new(2, 1);
+        game.commander_rules = crate::state::CommanderRules::from_game_type("Commander Two Player Duel");
+        let cmdr = game.create_obj(db.get("Krenko, Mob Boss").unwrap(), 0, crate::state::Zone::Battlefield);
+        game.obj_mut(cmdr).is_commander = true;
+        game.player_mut(0).commanders.push(cmdr);
+        game.player_mut(0).commander_casts.push((cmdr, 1));
+        game.record_commander_damage(1, cmdr, 7);
+        std::sync::Arc::make_mut(&mut game.battlefield).push(cmdr);
+
+        let v = game_view(&game, 0, &["Alice", "Bob"]);
+        let bf = v["players"][0]["battlefield"].as_object().unwrap();
+        let rules = bf.values().next().unwrap()["rules"].as_array().unwrap();
+        let texts: Vec<&str> = rules.iter().filter_map(Value::as_str).collect();
+        assert!(texts.contains(&"<b>Commander</b> 1 time played from the command zone."), "got: {texts:?}");
+        assert!(texts.contains(&"<b>Commander</b> did 7 combat damage to player Bob."), "got: {texts:?}");
+
+        // Move to command zone and verify the same lines appear on commandList
+        game.obj_mut(cmdr).zone = crate::state::Zone::Command;
+        std::sync::Arc::make_mut(&mut game.battlefield).retain(|&id| id != cmdr);
+        std::sync::Arc::make_mut(&mut game.command).push(cmdr);
+        let v_cmd = game_view(&game, 0, &["Alice", "Bob"]);
+        let cl = v_cmd["players"][0]["commandList"].as_array().unwrap();
+        let cl_texts: Vec<&str> = cl[0]["rules"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(cl_texts.contains(&"<b>Commander</b> 1 time played from the command zone."), "got: {cl_texts:?}");
+        assert!(cl_texts.contains(&"<b>Commander</b> did 7 combat damage to player Bob."), "got: {cl_texts:?}");
+    }
+
+    #[test]
+    fn top_card_reveal_exposes_top_card_to_allowed_viewers() {
+        let db = crate::cards();
+        let mut game = Game::new(2, 1);
+        let top = game.create_obj(db.get("Mountain").unwrap().clone(), 0, crate::state::Zone::Library);
+        game.player_mut(0).library.push(top);
+
+        // Without any reveal static, neither player sees topCard.
+        let v0 = game_view(&game, 0, &["Alice", "Bob"]);
+        let v1 = game_view(&game, 1, &["Alice", "Bob"]);
+        assert!(v0["players"][0].get("topCard").is_none());
+        assert!(v1["players"][0].get("topCard").is_none());
+
+        // Conspicuous Snoop (PlayWithTheTopCardRevealedEffect): visible to both controller and opponent.
+        let snoop = game.create_obj(db.get("Conspicuous Snoop").unwrap().clone(), 0, crate::state::Zone::Battlefield);
+        std::sync::Arc::make_mut(&mut game.battlefield).push(snoop);
+        let v0 = game_view(&game, 0, &["Alice", "Bob"]);
+        let v1 = game_view(&game, 1, &["Alice", "Bob"]);
+        assert_eq!(v0["players"][0]["topCard"]["name"], "Mountain");
+        assert_eq!(v1["players"][0]["topCard"]["name"], "Mountain");
+
+        // Replace with Mystic Forge (LookAtTopCardOfLibraryAnyTimeEffect): visible only to controller.
+        std::sync::Arc::make_mut(&mut game.battlefield).retain(|&id| id != snoop);
+        let forge = game.create_obj(db.get("Mystic Forge").unwrap().clone(), 0, crate::state::Zone::Battlefield);
+        std::sync::Arc::make_mut(&mut game.battlefield).push(forge);
+        let v0 = game_view(&game, 0, &["Alice", "Bob"]);
+        let v1 = game_view(&game, 1, &["Alice", "Bob"]);
+        assert_eq!(v0["players"][0]["topCard"]["name"], "Mountain");
+        assert!(v1["players"][0].get("topCard").is_none());
+    }
+
+    #[test]
+    fn partner_commanders_appear_in_can_play_objects_during_main1() {
+        let db = crate::cards();
+        let mut game = Game::new(2, 1);
+        game.commander_rules = crate::state::CommanderRules::from_game_type("Commander Two Player Duel");
+        game.starting_life = 40;
+        game.turn = 1;
+        game.active = Some(0);
+        game.priority = Some(0);
+        game.step = Some(crate::state::Step::PrecombatMain);
+        let rograkh =
+            game.create_obj(db.get("Rograkh, Son of Rohgahh").unwrap().clone(), 0, crate::state::Zone::Command);
+        let ardenn =
+            game.create_obj(db.get("Ardenn, Intrepid Archaeologist").unwrap().clone(), 0, crate::state::Zone::Command);
+        game.register_commander(0, rograkh, false);
+        game.register_commander(0, ardenn, false);
+        let v = game_view(&game, 0, &["Alice", "Bob"]);
+        let objs = v["canPlayObjects"]["objects"].as_object().expect("objects map");
+        let rograkh_ref = crate::replay::reference(&game, rograkh);
+        let entry = objs.get(&rograkh_ref).expect("Rograkh should be in canPlayObjects");
+        assert!(!entry["basicCastAbilities"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn face_down_exiles_mask_hidden_cards_and_only_reveal_to_permitted_seats() {
+        let db = crate::cards();
+        let mut game = Game::new(2, 1);
+
+        // Foretold card owned by seat 0: visible only to seat 0.
+        let ft = game.create_obj(db.get("Lightning Bolt").unwrap().clone(), 0, crate::state::Zone::Exile);
+        game.obj_mut(ft).foretold_turn = Some(1);
+        std::sync::Arc::make_mut(&mut game.exile).push(ft);
+        let ft_ref = crate::replay::reference(&game, ft);
+
+        // Gonti-style exiled_face_down card owned by seat 0, playable by seat 1: visible only to seat 1.
+        let gonti = game.create_obj(db.get("Grizzly Bears").unwrap().clone(), 0, crate::state::Zone::Exile);
+        game.obj_mut(gonti).exiled_face_down = true;
+        game.obj_mut(gonti).may_play = Some((1, u32::MAX));
+        std::sync::Arc::make_mut(&mut game.exile).push(gonti);
+        let gonti_ref = crate::replay::reference(&game, gonti);
+
+        // Pure face-down exile owned by seat 0 with no may_play (Bomat Courier / Asmodeus): hidden from everyone.
+        let secret = game.create_obj(db.get("Shock").unwrap().clone(), 0, crate::state::Zone::Exile);
+        game.obj_mut(secret).exiled_face_down = true;
+        std::sync::Arc::make_mut(&mut game.exile).push(secret);
+        let secret_ref = crate::replay::reference(&game, secret);
+
+        // Also cover o.face_down without exiled_face_down.
+        let fd = game.create_obj(db.get("Opt").unwrap().clone(), 0, crate::state::Zone::Exile);
+        game.obj_mut(fd).face_down = true;
+        std::sync::Arc::make_mut(&mut game.exile).push(fd);
+        let fd_ref = crate::replay::reference(&game, fd);
+
+        let v0 = game_view(&game, 0, &["Alice", "Bob"]);
+        let v1 = game_view(&game, 1, &["Alice", "Bob"]);
+
+        // Seat 0 sees its own foretold card, but NOT Gonti's card or hidden cards.
+        assert_eq!(v0["players"][0]["exile"][&ft_ref]["name"], "Foretell: Lightning Bolt");
+        assert!(v0["players"][0]["exile"][&ft_ref]["secondCardFace"].is_object());
+        assert_eq!(v0["players"][0]["exile"][&gonti_ref]["name"], "Face Down");
+        assert_eq!(v0["players"][0]["exile"][&gonti_ref]["alternateName"], "Face Down");
+        assert!(v0["players"][0]["exile"][&gonti_ref].get("secondCardFace").is_none());
+        assert_eq!(v0["players"][0]["exile"][&gonti_ref]["faceDown"], true);
+        assert_eq!(v0["players"][0]["exile"][&secret_ref]["name"], "Face Down");
+        assert!(v0["players"][0]["exile"][&secret_ref].get("secondCardFace").is_none());
+        assert_eq!(v0["players"][0]["exile"][&fd_ref]["name"], "Face Down");
+        assert!(v0["players"][0]["exile"][&fd_ref].get("secondCardFace").is_none());
+
+        // Seat 1 sees Gonti's card (in players[*].exile and exiles), but NOT seat 0's foretold or hidden cards.
+        assert_eq!(v1["players"][0]["exile"][&ft_ref]["name"], "Foretell");
+        assert!(v1["players"][0]["exile"][&ft_ref].get("secondCardFace").is_none());
+        assert_eq!(v1["players"][0]["exile"][&gonti_ref]["name"], "Face Down: Grizzly Bears");
+        assert!(v1["players"][0]["exile"][&gonti_ref]["secondCardFace"].is_object());
+        assert_eq!(v1["players"][0]["exile"][&secret_ref]["name"], "Face Down");
+        assert_eq!(v1["players"][0]["exile"][&fd_ref]["name"], "Face Down");
+        assert!(v1["exiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z.get(&gonti_ref).is_some_and(|c| c["name"] == "Face Down: Grizzly Bears")));
+        assert!(v0["exiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z.get(&gonti_ref).is_some_and(|c| c["name"] == "Face Down")));
+    }
+
+    #[test]
+    fn manifested_and_cloaked_morph_flags_and_rules_hidden_from_opponents() {
+        let db = crate::cards();
+        let morph_def = db
+            .iter()
+            .find(|c| {
+                c.abilities.iter().any(|a| matches!(a, crate::card::AbilityDef::MorphAbility { disguise: false, .. }))
+            })
+            .expect("db has a morph card")
+            .clone();
+
+        let mut game = Game::new(2, 1);
+        let id = game.create_obj(morph_def.clone(), 0, crate::state::Zone::Battlefield);
+        {
+            let o = game.obj_mut(id);
+            o.face_down = true;
+            o.face_down_as = Some(crate::card::FaceDown::Manifest);
+            o.face_up = Some(morph_def.clone());
+            o.def = std::sync::Arc::new(morph_def.face_down(crate::card::FaceDown::Manifest));
+        }
+        std::sync::Arc::make_mut(&mut game.battlefield).push(id);
+        let r = crate::replay::reference(&game, id);
+
+        let own_view = game_view(&game, 0, &["Alice", "Bob"]);
+        let opp_view = game_view(&game, 1, &["Alice", "Bob"]);
+        let own_card = &own_view["players"][0]["battlefield"][&r];
+        let opp_card = &opp_view["players"][0]["battlefield"][&r];
+
+        assert_eq!(own_card["manifested"], true);
+        assert_eq!(own_card["morphed"], true);
+        assert!(own_card["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.contains("becomes a 2/2 face-down creature"))));
+
+        assert_eq!(opp_card["manifested"], true);
+        assert_eq!(opp_card["morphed"], false);
+        assert_eq!(opp_card["disguised"], false);
+        assert!(!opp_card["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.contains("becomes a 2/2 face-down creature"))));
+
+        // A creature cast publicly with Morph still shows morphed: true and its Morph rule to opponents.
+        let m_id = game.create_obj(morph_def.clone(), 0, crate::state::Zone::Battlefield);
+        {
+            let o = game.obj_mut(m_id);
+            o.face_down = true;
+            o.face_down_as = Some(crate::card::FaceDown::Morph);
+            o.face_up = Some(morph_def.clone());
+            o.def = std::sync::Arc::new(morph_def.face_down(crate::card::FaceDown::Morph));
+        }
+        std::sync::Arc::make_mut(&mut game.battlefield).push(m_id);
+        let mr = crate::replay::reference(&game, m_id);
+        let opp_morph = &game_view(&game, 1, &["Alice", "Bob"])["players"][0]["battlefield"][&mr];
+        assert_eq!(opp_morph["morphed"], true);
+        assert!(opp_morph["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.contains("becomes a 2/2 face-down creature"))));
+    }
+
+    #[test]
+    fn mana_cost_to_symbols_canonical_order() {
+        use crate::card::ManaCost;
+        let complex = ManaCost::parse("{X}{2}{C}{S}{2/R}{C/W}{G/W}{G/W/P}{W}{B/P}").unwrap();
+        assert_eq!(
+            complex.to_symbols(),
+            vec!["{X}", "{2}", "{C}", "{S}", "{2/R}", "{C/W}", "{G/W}", "{G/W/P}", "{W}", "{B/P}"]
+        );
+        let zero = ManaCost::parse("{0}").unwrap();
+        assert_eq!(zero.to_symbols(), vec!["{0}"]);
+        let unpayable = ManaCost { unpayable: true, ..ManaCost::default() };
+        assert!(unpayable.to_symbols().is_empty());
+        let mut copy = complex.clone();
+        copy.text = "different text".into();
+        assert!(complex.same_cost(&copy));
+        copy.generic += 1;
+        assert!(!complex.same_cost(&copy));
+    }
+
+    #[test]
+    fn modified_mana_cost_emitted_for_tax_and_reductions() {
+        let db = crate::cards();
+        let mut game = Game::new(2, 1);
+        game.commander_rules.enabled = true;
+
+        // Commander in command zone with 1 prior cast (+2 generic tax)
+        let cmdr_def = db.get("Grizzly Bears").unwrap().clone(); // {1}{G}
+        let cmdr = game.create_obj(cmdr_def, 0, crate::state::Zone::Command);
+        game.obj_mut(cmdr).is_commander = true;
+        game.player_mut(0).commander_casts.push((cmdr, 1));
+        std::sync::Arc::make_mut(&mut game.command).push(cmdr);
+        let cmdr_ref = "C0";
+
+        // Unmodified spell in hand should omit modifiedManaCostStr and costChange
+        let plain_def = db.get("Lightning Bolt").unwrap().clone(); // {R}
+        let plain = game.create_obj(plain_def, 0, crate::state::Zone::Hand);
+        game.player_mut(0).hand.push(plain);
+        let plain_ref = crate::replay::reference(&game, plain);
+
+        // Spell in hand with cost reduction via Ruby Medallion ({R} or {1}{R} -> cheaper)
+        let red_def = db.get("Hill Giant").unwrap().clone(); // {3}{R}
+        let red_spell = game.create_obj(red_def, 0, crate::state::Zone::Hand);
+        game.player_mut(0).hand.push(red_spell);
+        let red_ref = crate::replay::reference(&game, red_spell);
+        let medallion_def = db.get("Ruby Medallion").unwrap().clone();
+        let medallion = game.create_obj(medallion_def, 0, crate::state::Zone::Battlefield);
+        std::sync::Arc::make_mut(&mut game.battlefield).push(medallion);
+
+        // Spell in hand increased by Thalia, Guardian of Thraben
+        let inst_def = db.get("Opt").unwrap().clone(); // {U}
+        let inst = game.create_obj(inst_def, 0, crate::state::Zone::Hand);
+        game.player_mut(0).hand.push(inst);
+        let inst_ref = crate::replay::reference(&game, inst);
+        let thalia_def = db.get("Thalia, Guardian of Thraben").unwrap().clone();
+        let thalia = game.create_obj(thalia_def, 1, crate::state::Zone::Battlefield);
+        std::sync::Arc::make_mut(&mut game.battlefield).push(thalia);
+
+        let v = game_view(&game, 0, &["Alice", "Bob"]);
+        let cmdr_view = v["players"][0]["commandList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == cmdr_ref)
+            .expect("commander in commandList");
+        assert_eq!(cmdr_view["modifiedManaCostStr"], json!(["{3}", "{G}"]));
+        assert_eq!(cmdr_view["costChange"], "increased");
+
+        // Ruby Medallion reduces Hill Giant {3}{R} by {1} -> {2}{R}
+        let red_view = &v["myHand"][&red_ref];
+        assert_eq!(red_view["modifiedManaCostStr"], json!(["{2}", "{R}"]));
+        assert_eq!(red_view["costChange"], "reduced");
+
+        // Thalia increases Opt {U} by {1} -> {1}{U}
+        let inst_view = &v["myHand"][&inst_ref];
+        assert_eq!(inst_view["modifiedManaCostStr"], json!(["{1}", "{U}"]));
+        assert_eq!(inst_view["costChange"], "increased");
+
+        // Thalia also increases Lightning Bolt {R} by {1} -> {1}{R} (and Ruby Medallion reduces it by {1} -> back to {R}!)
+        let plain_view = &v["myHand"][&plain_ref];
+        assert!(plain_view.get("modifiedManaCostStr").is_none());
+        assert!(plain_view.get("costChange").is_none());
+    }
+
+    fn legacy_attached_to(game: &Game, host: ObjId) -> Vec<ObjId> {
+        let mut attached: Vec<ObjId> =
+            game.battlefield.iter().copied().filter(|a| game.attached(*a) == Some(host)).collect();
+        attached.sort_by_key(|a| game.obj(*a).attached_at);
+        attached
+    }
+
+    fn legacy_attached_to_player(game: &Game, seat: Seat) -> Vec<ObjId> {
+        let mut attached: Vec<ObjId> =
+            game.battlefield.iter().copied().filter(|a| game.attached_player(*a) == Some(seat)).collect();
+        attached.sort_by_key(|a| game.obj(*a).attached_at);
+        attached
+    }
+
+    fn assert_attachment_index_matches_legacy(game: &Game, viewer: Seat) {
+        let idx = AttachmentIndex::build(game);
+        let v = game_view(game, viewer, &["Alice", "Bob"]);
+        let players = v["players"].as_array().expect("players array");
+        for seat in 0..game.seats() {
+            let p_view =
+                players.iter().find(|p| p["playerId"] == format!("P{seat}")).expect("player present in game view");
+            let expected_p: Vec<Value> =
+                legacy_attached_to_player(game, seat).iter().map(|a| json!(reference(game, *a))).collect();
+            assert_eq!(idx.attached_to_player(seat), legacy_attached_to_player(game, seat).as_slice());
+            assert_eq!(p_view["attachments"], Value::Array(expected_p));
+        }
+        for id in game.all_permanents() {
+            let expected = legacy_attached_to(game, id);
+            assert_eq!(idx.attached_to(id), expected.as_slice());
+            let r = reference(game, id);
+            let perm = players
+                .iter()
+                .find_map(|p| p["battlefield"].get(&r))
+                .expect("permanent present in a player battlefield");
+            let expected_refs: Vec<Value> = expected.iter().map(|a| json!(reference(game, *a))).collect();
+            assert_eq!(perm["attachments"], Value::Array(expected_refs));
+            match game.attached(id) {
+                Some(to) => {
+                    assert_eq!(perm["attachedTo"], json!(reference(game, to)));
+                    assert_eq!(perm["attachedToPermanent"], json!(true));
+                    assert_eq!(
+                        perm["attachedControllerDiffers"],
+                        json!(game.obj(to).controller != game.obj(id).controller)
+                    );
+                }
+                None => {
+                    assert_eq!(perm["attachedToPermanent"], json!(false));
+                    assert_eq!(perm["attachedControllerDiffers"], json!(false));
+                    match game.attached_player(id) {
+                        Some(seat) => assert_eq!(perm["attachedTo"], json!(format!("P{seat}"))),
+                        None => assert!(perm.get("attachedTo").is_none()),
+                    }
+                }
+            }
+            // Verify restriction_hints matches standalone (unindexed) path identically.
+            assert_eq!(restriction_hints(game, id, Some(&idx)), restriction_hints(game, id, None));
+        }
+    }
+
+    fn spawn_bf(game: &mut Game, def: Arc<CardDef>, controller: Seat, token: bool) -> ObjId {
+        let id = game.create_obj(def, controller, Zone::Battlefield);
+        game.obj_mut(id).token = token;
+        std::sync::Arc::make_mut(&mut game.battlefield).push(id);
+        id
+    }
+
+    #[test]
+    fn attachment_index_matches_legacy_across_scenarios() {
+        let db = crate::cards();
+        let mut game = Game::new(2, 1);
+        game.step = Some(Step::PrecombatMain);
+        let bears = db.get("Grizzly Bears").unwrap().clone();
+        let plains = db.get("Plains").unwrap().clone();
+
+        // 1. Unattached tokens yield empty attachments arrays and no attachedTo.
+        let tok_a = spawn_bf(&mut game, bears.clone(), 0, true);
+        let tok_b = spawn_bf(&mut game, bears.clone(), 1, true);
+        assert_attachment_index_matches_legacy(&game, 0);
+
+        // 2. Multiple attachments (Aura + Equipment + Fortification) on one host with ordering and tie-breaking.
+        let host_a = spawn_bf(&mut game, bears.clone(), 0, false);
+        let host_b = spawn_bf(&mut game, bears.clone(), 0, false);
+        let land = spawn_bf(&mut game, plains, 0, false);
+        let aura = spawn_bf(&mut game, db.get("Pacifism").unwrap().clone(), 1, false);
+        let equip = spawn_bf(&mut game, db.get("Lightning Greaves").unwrap().clone(), 0, false);
+        let mut fort_def = (*bears).clone();
+        fort_def.name = "Test Fortification".into();
+        fort_def.types = vec![CardType::Artifact];
+        fort_def.subtypes = vec!["Fortification".into()];
+        let fort = spawn_bf(&mut game, Arc::new(fort_def), 0, false);
+        let aura_tie = spawn_bf(&mut game, db.get("Pacifism").unwrap().clone(), 1, false);
+
+        let host_a_zcc = game.obj(host_a).zcc;
+        let host_b_zcc = game.obj(host_b).zcc;
+        let land_zcc = game.obj(land).zcc;
+        game.attach_to(aura, host_a, host_a_zcc);
+        game.attach_to(equip, host_a, host_a_zcc);
+        game.attach_to(fort, land, land_zcc);
+        game.attach_to(aura_tie, host_a, host_a_zcc);
+        // Force an equal attached_at tie between aura and aura_tie after equip.
+        game.obj_mut(aura).attached_at = 20;
+        game.obj_mut(aura_tie).attached_at = 20;
+        game.obj_mut(equip).attached_at = 10;
+        assert_attachment_index_matches_legacy(&game, 0);
+        assert_attachment_index_matches_legacy(&game, 1);
+
+        // Verify exact ordering (equip first, then aura before aura_tie preserving battlefield order).
+        let idx = AttachmentIndex::build(&game);
+        assert_eq!(idx.attached_to(host_a), &[equip, aura, aura_tie]);
+        assert_eq!(idx.attached_to(land), &[fort]);
+        assert!(idx.attached_to(tok_a).is_empty());
+        assert!(idx.attached_to(tok_b).is_empty());
+
+        // Verify mixed controller placement + Pacifism CantAttackBlockAttachedEffect restriction icon/rules.
+        let v0 = game_view(&game, 0, &["Alice", "Bob"]);
+        let host_a_ref = reference(&game, host_a);
+        let aura_ref = reference(&game, aura);
+        let aura_view = &v0["players"][0]["battlefield"][&aura_ref];
+        assert_eq!(aura_view["controlled"], json!(false));
+        assert_eq!(aura_view["attachedControllerDiffers"], json!(true));
+        let host_a_view = &v0["players"][0]["battlefield"][&host_a_ref];
+        let icons = host_a_view["cardIcons"].as_array().expect("cardIcons array");
+        assert!(icons.iter().any(|ic| ic["cardIconType"] == "OTHER_HAS_RESTRICTIONS"));
+
+        // 3. Player-attached Auras (including ties).
+        let curse_1 = spawn_bf(&mut game, db.get("Pacifism").unwrap().clone(), 0, false);
+        let curse_2 = spawn_bf(&mut game, db.get("Pacifism").unwrap().clone(), 0, false);
+        game.attach_to_player(curse_1, 1);
+        game.attach_to_player(curse_2, 1);
+        game.obj_mut(curse_1).attached_at = 50;
+        game.obj_mut(curse_2).attached_at = 50;
+        assert_attachment_index_matches_legacy(&game, 0);
+        assert_eq!(AttachmentIndex::build(&game).attached_to_player(1), &[curse_1, curse_2]);
+
+        // 4. Move attachment from host_a to host_b, then detach.
+        game.attach_to(equip, host_b, host_b_zcc);
+        assert_attachment_index_matches_legacy(&game, 0);
+        assert_eq!(AttachmentIndex::build(&game).attached_to(host_b), &[equip]);
+        game.unattach(equip);
+        assert_attachment_index_matches_legacy(&game, 0);
+        assert!(AttachmentIndex::build(&game).attached_to(host_b).is_empty());
+
+        // 5. Remove an attachment and remove a host.
+        game.move_to(aura_tie, Zone::Graveyard);
+        assert_attachment_index_matches_legacy(&game, 0);
+        game.move_to(land, Zone::Exile);
+        assert_attachment_index_matches_legacy(&game, 0);
+
+        // 6. Phasing out a host with an attached Aura leaves both in game.phased, not game.battlefield.
+        assert!(game.phase_out(host_a, false));
+        assert_attachment_index_matches_legacy(&game, 0);
+        assert!(AttachmentIndex::build(&game).attached_to(host_a).is_empty());
+    }
+
+    #[test]
+    #[ignore = "deterministic scaling benchmark for issue #680; run with --release -- --ignored --nocapture"]
+    fn bench_attachment_view_scaling() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let db = crate::cards();
+        let token_def = db.get("Grizzly Bears").unwrap().clone();
+        let aura_def = db.get("Pacifism").unwrap().clone();
+
+        let make_board = |n: usize, with_attachments: bool| {
+            let mut game = Game::new(2, 1);
+            game.step = Some(Step::PrecombatMain);
+            let mut ids = Vec::with_capacity(n);
+            for i in 0..n {
+                let seat = i % 2;
+                let id = spawn_bf(&mut game, token_def.clone(), seat, true);
+                ids.push(id);
+            }
+            if with_attachments {
+                let attach_count = n / 8;
+                for k in 0..attach_count {
+                    let host = ids[k * 2];
+                    let host_zcc = game.obj(host).zcc;
+                    let aura = spawn_bf(&mut game, aura_def.clone(), (k + 1) % 2, false);
+                    game.attach_to(aura, host, host_zcc);
+                    if k % 4 == 0 {
+                        let curse = spawn_bf(&mut game, aura_def.clone(), k % 2, false);
+                        game.attach_to_player(curse, (k + 1) % 2);
+                    }
+                }
+            }
+            game
+        };
+
+        for (label, with_att) in [("unattached", false), ("mixed_attachments", true)] {
+            println!("=== {} ===", label);
+            let sizes: &[usize] = if with_att { &[64, 256, 512, 1024] } else { &[64, 256, 512, 1024, 4096] };
+            for &n in sizes {
+                let game = make_board(n, with_att);
+                let bf = game.battlefield.clone();
+
+                let iters_legacy = if n >= 4096 {
+                    1
+                } else if n >= 1024 {
+                    2
+                } else {
+                    5
+                };
+                let t0 = Instant::now();
+                let mut total_legacy = 0usize;
+                for _ in 0..iters_legacy {
+                    for &id in bf.iter() {
+                        total_legacy += legacy_attached_to(&game, id).len();
+                    }
+                }
+                let legacy_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters_legacy as f64;
+                black_box(total_legacy);
+
+                let iters_idx = 20;
+                let t1 = Instant::now();
+                let mut total_idx = 0usize;
+                for _ in 0..iters_idx {
+                    let idx = AttachmentIndex::build(&game);
+                    for &id in bf.iter() {
+                        total_idx += idx.attached_to(id).len();
+                    }
+                }
+                let idx_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters_idx as f64;
+                black_box(total_idx);
+
+                let view_ms = if n <= 1024 {
+                    let iters_view = if n >= 1024 { 2 } else { 5 };
+                    let tv = Instant::now();
+                    for _ in 0..iters_view {
+                        black_box(game_view(&game, 0, &["Alice", "Bob"]));
+                    }
+                    format!("{:.2} ms", tv.elapsed().as_secs_f64() * 1000.0 / iters_view as f64)
+                } else {
+                    "skipped".to_string()
+                };
+
+                println!(
+                    "N={:4} (bf={:4}): legacy_lookup={:7.2} ms | index_lookup={:6.3} ms ({:6.1}x) | game_view={}",
+                    n,
+                    bf.len(),
+                    legacy_ms,
+                    idx_ms,
+                    legacy_ms / idx_ms.max(0.0001),
+                    view_ms
+                );
+            }
+        }
     }
 }

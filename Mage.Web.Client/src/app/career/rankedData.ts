@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo } from 'react';
 import type { LadderState } from '../../protocol/generated/views';
 import { toWire } from '../decks/deckModel';
@@ -14,6 +14,7 @@ import { useGames } from '../stores/games';
 import { usePlay } from '../stores/play';
 import { useSession } from '../stores/session';
 import { warmMatch } from './careerData';
+import { warmDeck } from '../ui/imageCache';
 import { rewardsPath } from './progressModel';
 
 /** Ranked (#431) from the server: a format's standing, the picked opponent, starting a game and what it did. */
@@ -44,11 +45,23 @@ function useSignedIn(): boolean {
 export type RankedQueue = 'open' | 'bo3' | 'pod' | 'league';
 
 export function useRankedState(format: string, enabled = true, queue: RankedQueue = 'open') {
-  return useQuery({ queryKey: KEY.state(format, queue), queryFn: () => api.ladderState(format, queue), enabled: useSignedIn() && enabled, staleTime: 0 });
+  return useQuery({
+    queryKey: KEY.state(format, queue),
+    queryFn: () => api.ladderState(format, queue),
+    enabled: useSignedIn() && enabled,
+    staleTime: 0,
+    placeholderData: keepPreviousData,
+  });
 }
 
 export function useRankedOpponent(format: string, enabled = true, queue: RankedQueue = 'open') {
-  return useQuery({ queryKey: KEY.opponent(format, queue), queryFn: () => api.ladderOpponent(format, queue), enabled: useSignedIn() && enabled, staleTime: 0 });
+  return useQuery({
+    queryKey: KEY.opponent(format, queue),
+    queryFn: () => api.ladderOpponent(format, queue),
+    enabled: useSignedIn() && enabled,
+    staleTime: 0,
+    placeholderData: keepPreviousData,
+  });
 }
 
 export function useRankedGameDeck(gameId: string | null) {
@@ -66,6 +79,7 @@ export function useMythicStandings(format: string, queue: RankedQueue = 'open', 
     queryFn: () => api.ladderMythicStandings(format, queue, includeBots),
     enabled: useSignedIn() && enabled && format !== 'limited',
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -140,6 +154,7 @@ export function useRankedResult(tableId: string | null) {
 export async function playRanked(format: string, deck: WireDeck, queue: 'open' | 'bo3' | 'pod' = 'open'): Promise<void> {
   useEvents.setState({ currentTournamentId: null });
   usePlay.setState({ phase: 'waitingForGame', error: null, deckId: null, returnPath: rankedPath(format, null, queue) });
+  warmDeck(deck);
   try {
     const match = await api.ladderPlay(format, deck, queue);
     warmMatch(match);
@@ -172,6 +187,10 @@ export function findActiveRankedGameId(state: LadderState | null | undefined): s
 /** Re-opens (or switches back to) an active ranked/league game and returns its route path (#617). */
 export async function resumeRankedGame(gameId: string, tableId: string | null | undefined, returnPath: string): Promise<string> {
   usePlay.setState({ tableId: tableId ?? null, returnPath });
+  const existing = useGames.getState().sessions[gameId];
+  if (existing && (existing.getState().gameOver || existing.getState().resyncing)) {
+    useGames.getState().forget(gameId);
+  }
   if (!useGames.getState().sessions[gameId]) {
     useGames.getState().open(gameId, null, 'play', {
       tableId: tableId ?? null,

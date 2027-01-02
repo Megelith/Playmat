@@ -255,3 +255,148 @@ test('mixed battlefield and exile targeting offers both an Exile / graveyard pic
   session.dispose();
   bus.dispose();
 });
+
+function targetStage() {
+  const listeners = new Set<(event: ServerEvent) => void>();
+  const bus = new EventBus({
+    onEvent: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    onSessionStart: () => () => undefined,
+    onStatus: () => () => undefined,
+  });
+  const sendPlayerUUID = vi.fn(async () => undefined);
+  const session = new GameSession({ sendPlayerUUID } as unknown as Api, bus, { gameId: 'g-pick', playerId: 'me', mode: 'play' });
+  let messageId = 0;
+  function LiveStage() {
+    const state = useSyncExternalStore(session.store.subscribe, session.store.getState);
+    return <MatchStage session={session} state={state} />;
+  }
+  const rendered = render(<QueryClientProvider client={queryClient}><MemoryRouter><LiveStage /></MemoryRouter></QueryClientProvider>);
+  const ask = (message: string) => act(() => listeners.forEach((listener) => listener({
+    method: 'GAME_TARGET',
+    objectId: 'g-pick',
+    messageId: ++messageId,
+    data: {
+      message, flag: true, targets: ['bear', 'elf', 'them'], options: { queryType: 'PICK_TARGET' },
+      gameView: {
+        myPlayerId: 'me', activePlayerId: 'me', turn: 5, step: 'PRECOMBAT_MAIN',
+        players: [
+          { playerId: 'me', name: 'Alice', life: 20, handCount: 0, battlefield: { elf: { id: 'elf', name: 'Arbor Elf', cardTypes: ['CREATURE'] } } },
+          { playerId: 'them', name: 'Bob', life: 20, handCount: 0, battlefield: { bear: { id: 'bear', name: 'Grizzly Bears', cardTypes: ['CREATURE'] } } },
+        ],
+      },
+    },
+  } as unknown as ServerEvent)));
+  const tap = (id: string) => fireEvent.click(rendered.container.querySelector(`[data-object-id="${id}"]`)!);
+  return { ask, tap, sendPlayerUUID, dispose: () => { rendered.unmount(); session.dispose(); bus.dispose(); } };
+}
+
+test('with Confirm targets on, a tapped target can be changed or let go before it is sent', () => {
+  useSettings.getState().update({ confirmTargets: true });
+  const { ask, tap, sendPlayerUUID, dispose } = targetStage();
+  const confirm = () => screen.queryByRole('button', { name: /confirm target/i });
+  ask('Select target creature (Flametongue Kavu)');
+  expect(confirm()).toBeNull();
+  tap('elf');
+  expect(screen.getByText('Target Arbor Elf?')).toBeTruthy();
+  tap('elf');
+  expect(confirm()).toBeNull();
+  tap('elf');
+  tap('bear');
+  expect(screen.getByText('Target Grizzly Bears?')).toBeTruthy();
+  expect(sendPlayerUUID).not.toHaveBeenCalled();
+
+  // another question starts with nothing picked, even over the same targets
+  ask('Select another target creature');
+  expect(confirm()).toBeNull();
+  tap('bear');
+  fireEvent.click(confirm()!);
+  expect(sendPlayerUUID).toHaveBeenCalledTimes(1);
+  expect(sendPlayerUUID).toHaveBeenCalledWith('g-pick', 'bear');
+  // still shown as picked until the server answers
+  expect(screen.getByText('Target Grizzly Bears?')).toBeTruthy();
+  dispose();
+});
+
+test('with Confirm targets off, a tapped target is sent at once', () => {
+  useSettings.getState().update({ confirmTargets: false });
+  const { ask, tap, sendPlayerUUID, dispose } = targetStage();
+  ask('Select target creature (Flametongue Kavu)');
+  tap('bear');
+  expect(sendPlayerUUID).toHaveBeenCalledWith('g-pick', 'bear');
+  dispose();
+});
+
+test('Escape opens and closes the Arena-style pause menu when nothing is being cancelled', () => {
+  const { dispose } = match();
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+
+  // Open via Escape
+  fireEvent.keyDown(window, { key: 'Escape' });
+  const dialog = screen.getByRole('dialog', { name: 'Match menu' });
+  expect(dialog.textContent).toContain('Resume match');
+  expect(dialog.textContent).toContain('Settings');
+  expect(dialog.textContent).toContain('Concede');
+
+  // Close via Escape
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+
+  // Open again and close via Resume match button
+  fireEvent.keyDown(window, { key: 'Escape' });
+  fireEvent.click(screen.getByRole('button', { name: 'Resume match' }));
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+  dispose();
+});
+
+test('Escape closes an open unpinned GameLog before opening the pause menu', () => {
+  const { dispose } = match();
+  fireEvent.click(screen.getByRole('button', { name: /log/i }));
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+
+  // Now that the log is closed, a second Escape opens the pause menu
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.getByRole('dialog', { name: 'Match menu' })).toBeTruthy();
+  dispose();
+});
+
+test('Escape cancels a cancelable payMana prompt instead of opening the pause menu', () => {
+  const bus = new EventBus(rpc);
+  const sendPlayerBoolean = vi.fn().mockResolvedValue(true);
+  const session = new GameSession({ ...api, sendPlayerBoolean } as unknown as Api, bus, { gameId: 'g-mana', playerId: 'me', mode: 'play' });
+  const view = {
+    players: [
+      { playerId: 'me', name: 'Alice', life: 20, handCount: 1 },
+      { playerId: 'them', name: 'Bob', life: 20, handCount: 1 },
+    ],
+  };
+  const Live = () => <MatchStage session={session} state={useSyncExternalStore(session.store.subscribe, () => session.getState())} />;
+  const rendered = render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <Live />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  act(() => bus.dispatch(({
+    method: 'GAME_PLAY_MANA',
+    objectId: 'g-mana',
+    data: {
+      message: 'Pay {1}{R}',
+      gameView: view,
+      options: { special: false },
+    },
+  } as unknown as ServerEvent)));
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.queryByRole('dialog', { name: 'Match menu' })).toBeNull();
+  expect(sendPlayerBoolean).toHaveBeenCalledWith('g-mana', false);
+  rendered.unmount();
+  session.dispose();
+  bus.dispose();
+});

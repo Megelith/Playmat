@@ -122,9 +122,28 @@ async fn main() {
     .await
     .expect("career modes manager");
     career_modes.set_lobby(lobby.clone());
+    career_modes.set_solo_pool(solo.pool().clone());
     ladder.set_career(career_modes.pool().clone());
     sessions.set_career(career_modes.pool().clone());
     let admin_live = playmat_platform::admin_live::AdminLiveManager::new(sessions.clone(), lobby.clone());
+    {
+        let content = career_modes.content();
+        let mut deck_names = Vec::new();
+        for deck in content.decks.values() {
+            for entry in playmat_platform::lobby::warm_from_decks([deck]) {
+                if let Some(name) = entry.get("name").and_then(serde_json::Value::as_str) {
+                    deck_names.push(name.to_string());
+                }
+            }
+        }
+        for name in content.starter_cards.keys() {
+            deck_names.push(name.clone());
+        }
+        let all_names: Vec<String> = playmat_engine::cards().names().map(str::to_string).collect();
+        let warmer = admin_live.image_warmer();
+        warmer.set_sources(deck_names, all_names);
+        warmer.start_scheduler();
+    }
     let lobby_for_app = lobby.clone();
     let games_replays_dir = games.replays_dir().to_path_buf();
     let replays_off = std::env::var("XMAGE_REPLAYS")
@@ -143,6 +162,7 @@ async fn main() {
         Some(career_modes),
         Some(admin_live),
     );
+    platform.set_engine_cards(Arc::new(playmat_engine::cards().names().map(str::to_string).collect()));
     platform.load_catalog().await;
     tokio::spawn(platform.clone().watch());
     let hosts =
@@ -318,6 +338,17 @@ async fn upgrade(
     let Ok(upgrade) = upgrade else {
         return (StatusCode::BAD_REQUEST, "WebSocket only\n").into_response();
     };
+    if !app.config.allowed_origins.is_empty() {
+        let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+        let origin = match (origins.next(), origins.next()) {
+            (Some(first), None) => first.to_str().ok(),
+            _ => None,
+        };
+        if !app.config.origin_allowed(origin) {
+            warn!("Rejected WebSocket upgrade from {peer}: disallowed origin {:?}", origin);
+            return (StatusCode::FORBIDDEN, "Origin not allowed\n").into_response();
+        }
+    }
     let options = Options::default()
         .with_low_latency_compression()
         .with_limits(app.config.max_message_bytes, app.config.max_message_bytes)
@@ -394,7 +425,14 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     (status_code, [(axum::http::header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
 }
 
-async fn metrics(State(app): State<Arc<App>>) -> Response {
+async fn metrics(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if webhooks::authorize_maintenance(&app, Some(peer), &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+    }
     let mut text = app.metrics.render();
     if app.hosts.enabled {
         app.hosts.render(&mut text);
@@ -403,7 +441,14 @@ async fn metrics(State(app): State<Arc<App>>) -> Response {
 }
 
 /// `GET /totals`: the counters kept across restarts, by day, with the last seven days summed
-async fn totals_report(State(app): State<Arc<App>>) -> Response {
+async fn totals_report(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if webhooks::authorize_maintenance(&app, Some(peer), &headers).is_none() {
+        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+    }
     match &app.totals {
         Some(_) => {
             app.save_totals();

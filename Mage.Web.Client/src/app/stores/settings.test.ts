@@ -34,3 +34,41 @@ test('full control pauses floating mana payments and the preset disables them', 
   expect(toUserData(settings).manaPoolAutomatic).toBe(true);
   expect(toUserData({ ...settings, ...FULL_CONTROL })).toMatchObject({ manaPoolAutomatic: false, manaPoolAutomaticRestricted: true });
 });
+
+test.each([true, false])('targets are confirmed by default where the main pointer is a finger (%s)', async (touch) => {
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: touch && query === '(pointer: coarse)', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  try {
+    const { useSettings } = await import('./settings');
+    expect(useSettings.getState().settings.confirmTargets).toBe(touch);
+    // the player's own choice stays
+    localStorage.setItem('playmat.settings', JSON.stringify({ confirmTargets: !touch }));
+    vi.resetModules();
+    expect((await import('./settings')).useSettings.getState().settings.confirmTargets).toBe(!touch);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test('fastResolveStack defaults to on and full control disables it', async () => {
+  const { DEFAULT_SETTINGS, FULL_CONTROL, STREAMLINED, toUserData } = await import('./settings');
+  expect(DEFAULT_SETTINGS.fastResolveStack).toBe(true);
+  expect(STREAMLINED.fastResolveStack).toBe(true);
+  expect(FULL_CONTROL.fastResolveStack).toBe(false);
+  expect(toUserData(DEFAULT_SETTINGS).fastResolveStack).toBe(true);
+  expect(toUserData(DEFAULT_SETTINGS, true).fastResolveStack).toBe(false);
+  expect(toUserData({ ...DEFAULT_SETTINGS, fastResolveStack: false }).fastResolveStack).toBe(false);
+});
+
+test('holdUnreactableStack defaults to on and stackScale clamps to 0.8..1.6 in 0.1 steps', async () => {
+  const { clampStackScale, DEFAULT_SETTINGS, useSettings } = await import('./settings');
+  expect(DEFAULT_SETTINGS.holdUnreactableStack).toBe(true);
+  expect(DEFAULT_SETTINGS.stackScale).toBe(1);
+  expect(clampStackScale(0.2)).toBe(0.8);
+  expect(clampStackScale(2.5)).toBe(1.6);
+  expect(clampStackScale(1.24)).toBe(1.2);
+  expect(clampStackScale(Number.NaN)).toBe(1);
+
+  useSettings.getState().update({ stackScale: 1.9, holdUnreactableStack: false });
+  expect(useSettings.getState().settings.stackScale).toBe(1.6);
+  expect(useSettings.getState().settings.holdUnreactableStack).toBe(false);
+});

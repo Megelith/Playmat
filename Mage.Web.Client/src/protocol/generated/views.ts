@@ -315,9 +315,11 @@ export interface CardView extends SimpleCardView {
     leftSplitTypeLine?: string;
     loyalty?: string;
     mageObjectType?: MageObjectType;
+    costChange?: 'reduced' | 'increased' | 'changed';
     manaCostLeftStr?: string[];
     manaCostRightStr?: string[];
     manaValue?: number;
+    modifiedManaCostStr?: string[];
     name?: string;
     originalColorIdentity?: string;
     originalIsCopy?: boolean;
@@ -2532,6 +2534,29 @@ export interface SelfPlayTrainer {
     run?: string;
 }
 
+export interface ImageWarmStatus {
+    available?: boolean;
+    bytes?: number;
+    cached?: number;
+    catalogCards?: number;
+    deckCards?: number;
+    done?: number;
+    failed?: number;
+    fetched?: number;
+    finishedAt?: number | null;
+    lastError?: string | null;
+    lastRunAt?: number | null;
+    missing?: number;
+    nightly?: boolean;
+    phase?: string;
+    rate?: number;
+    running?: boolean;
+    scope?: string;
+    sizes?: string[];
+    startedAt?: number | null;
+    total?: number;
+}
+
 export interface SelfPlayView {
     chunksDone24h?: number;
     chunksStopped24h?: number;
@@ -2937,6 +2962,7 @@ export interface UserData extends Serializable {
     avatarId?: number;
     confirmEmptyManaPool?: boolean;
     constructedRating?: number;
+    fastResolveStack?: boolean;
     flagName?: string;
     generalRating?: number;
     groupId?: number;

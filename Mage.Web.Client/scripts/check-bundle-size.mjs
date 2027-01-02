@@ -204,10 +204,49 @@ import { gzipSync } from 'node:zlib';
 // app raised 2026-12-17 from 1072 kB for production Wave 6+ Atelier Press FoilBoosterRip pull sequence, prestige
 // collector storefront card with live 3-card preview fan, Pull 5 pack option, and en/es strings (all in lazy
 // CapsuleShopScreen and PullSequence chunks). Measured entry 96.8 kB, initial 233.9 kB, app 1076.3 kB
+// app raised 2026-12-29 from 1080 kB for floating-pool auto-pay, Cabal Coffers rejection, and clarified Academy
+// shop lock copy (measured app 1080.0 kB).
+// app raised 2026-12-30 from 1084 kB for the lazy Cosmetic Collection catalogue (/collection), its filter/sort model,
+// EN/ES copy, and the dramatic Commander Cast overlay, battlefield slam, and audio fanfare (entry 97.8 kB and initial
+// 234.9 kB unchanged; measured app 1098.1 kB).
+// app raised 2026-12-30 from 1102 kB for combat feel and desync fixes (scattered weight-scaled damage numbers, total
+// combat badge, directional hit streaks and clash sparks, lingering departed combat/spell cards, step-by-step life
+// updates, and delayed lethal OUT; entry 97.9 kB and initial 234.9 kB unchanged; measured app 1103.6 kB).
+// app raised 2026-12-30 from 1106 kB for fast-resolve repeated stack effects (stackBatch.ts, Settings toggle + EN/ES
+// copy, accelerated burst VFX/bolts, auto-pass batching, and compact stack grouping; entry 97.9 kB and initial 235.0 kB
+// unchanged; measured app 1106.8 kB).
+// app raised 2026-12-30 from 1108 kB for the Arena-style ESC match pause menu (dialog layout, quick sound toggle,
+// EN/ES strings, and shortcuts entry; entry 97.9 kB and initial 235.0 kB unchanged; measured app 1108.6 kB).
+// app raised 2026-12-30 from 1110 kB for the lazy DeckInspectView workspace shared by Ranked opponent decks and
+// Campaign deck lists (Commander spotlight, visual grid / list toggle, mana curve, card preview, DFC flip, filter,
+// clipboard copy, and EN/ES copy; entry 98.0 kB and initial 235.0 kB ok; measured app 1114.8 kB).
+// app raised 2026-12-30 from 1116 kB for the signature & everyday board VFX overhaul (authored SVG silhouettes,
+// curved Bezier siphon/psychic tethers, directional flame comet, cataclysm sweep, and board feedback upgrades in the
+// lazy MatchStage chunk; entry 98.0 kB and initial 235.0 kB unchanged; measured app 1120.2 kB).
+// app raised 2026-12-30 from 1122 kB for grouped drag-and-drop card & trigger ordering (cardOrder.ts, useBatchOrder.ts,
+// CardOrderPicker with pointer/keyboard reordering, shortcut sorts, and batch submission in the lazy MatchStage chunk;
+// entry 98.0 kB and initial 235.0 kB unchanged; measured app 1125.6 kB).
+// entry raised 2026-12-30 from 98 kB and app from 1127 kB for the standalone /challenges hub, /challenges/:mode route,
+// free-deck Weekly Challenge selector, and EN/ES copy (measured entry 98.3 kB, initial 235.3 kB, app 1131.5 kB).
+// app raised 2026-12-30 from 1134 kB for the Admin UI overhaul (grouped sidebar, inbox quick-jump header,
+// live badges, and FeedbackPage filters/search/triage cards in the lazy AdminScreen chunk; entry 98.6 kB and
+// initial 235.7 kB stay within budget; measured app 1137.6 kB).
+// app raised 2027-01-01 from 1138 kB for the reworked fire and tendrils signature VFX in the lazy MatchStage
+// chunk (#683: gradient flame comet, wake, optical detonation, obsidian rift wisps, death sigil reticle, and
+// deduplicated LinGrad/FlareCrossDefs helpers; entry 98.7 kB and initial 235.7 kB stay within budget;
+// measured app 1139.5 kB).
+// app raised 2027-01-01 from 1142 kB for live client-error fixes (lazy serverReporter noise filter & stale-chunk
+// recovery, Safari-safe regexes, keybind guards) and open feedback UX (#17 proliferate bulk-select, #15 stack scale
+// slider and unreactable action hold, #5 priority-pass chips on StackZone; entry 98.8 kB and initial 235.8 kB stay
+// within budget; measured app 1143.6 kB).
 const BUDGET_KB = {
-  entry: 98,
-  initial: 236,
-  app: 1080,
+  entry: 99,
+  // Raised from 236 for LoginScreen inner sheet wrapper (#668: +0.03 kB, measured initial 236.01 kB).
+  initial: 237,
+  // Raised for Challenges 2HG/Archenemy/History Log/Avatar fixes (#701: 1142.7 kB) combined with
+  // web-errors-ux (measured app 1144.8 kB, entry 98.9 kB, initial 236.0 kB).
+  // Raised from 1145 for token/land piles (#699: measured app 1145.6 kB) plus headroom for web layout PRs.
+  app: 1147,
 };
 
 const dist = new URL('../dist/', import.meta.url).pathname;

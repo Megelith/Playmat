@@ -47,48 +47,29 @@
 		}
 	}
 
-	# Game WebSocket connection to the local XMage server (or Rust gateway when XMAGE_GATEWAY=on)
+	# Game WebSocket connection directly to standalone playmat-gateway on 17180.
 	handle /ws* {
-		@gateway expression `"{$XMAGE_GATEWAY:off}" == "on"`
-		reverse_proxy @gateway 127.0.0.1:17180 127.0.0.1:17172 {
-			lb_policy first
-			fail_duration 30s
-			header_up X-Forwarded-For {client_ip}
-			header_up X-Real-IP {client_ip}
-		}
-		reverse_proxy 127.0.0.1:17172 {
+		reverse_proxy 127.0.0.1:17180 {
 			header_up X-Forwarded-For {client_ip}
 			header_up X-Real-IP {client_ip}
 		}
 	}
 
+	# Support payment webhooks (Ko-fi, GitHub Sponsors), POST only, handled natively by playmat-gateway on 17180.
 	handle /hooks/* {
 		@notPost not method POST
 		respond @notPost 405
-		@gateway expression `"{$XMAGE_GATEWAY:off}" == "on"`
-		reverse_proxy @gateway 127.0.0.1:17180 127.0.0.1:17174 {
-			lb_policy first
-			fail_duration 30s
-			header_up X-Forwarded-For {client_ip}
-			header_up X-Real-IP {client_ip}
-		}
-		reverse_proxy 127.0.0.1:17174 {
+		reverse_proxy 127.0.0.1:17180 {
 			header_up X-Forwarded-For {client_ip}
 			header_up X-Real-IP {client_ip}
 		}
 	}
 
+	# Public support goal JSON (GET/HEAD/OPTIONS), handled natively by playmat-gateway on 17180.
 	handle /public/* {
 		@notRead not method GET HEAD OPTIONS
 		respond @notRead 405
-		@gateway expression `"{$XMAGE_GATEWAY:off}" == "on"`
-		reverse_proxy @gateway 127.0.0.1:17180 127.0.0.1:17174 {
-			lb_policy first
-			fail_duration 30s
-			header_up X-Forwarded-For {client_ip}
-			header_up X-Real-IP {client_ip}
-		}
-		reverse_proxy 127.0.0.1:17174 {
+		reverse_proxy 127.0.0.1:17180 {
 			header_up X-Forwarded-For {client_ip}
 			header_up X-Real-IP {client_ip}
 		}
@@ -97,7 +78,6 @@
 	# Card pictures and Scryfall API lookups proxied directly to Scryfall
 	handle /img/* {
 		header {
-			>Access-Control-Allow-Origin "*"
 			Access-Control-Allow-Methods "GET, POST, OPTIONS"
 			Access-Control-Allow-Headers "Content-Type"
 			Access-Control-Max-Age "86400"
@@ -106,6 +86,8 @@
 		respond @preflight 204
 
 		handle_path /img/cards/* {
+			@notRead not method GET HEAD
+			respond @notRead 405
 			reverse_proxy https://cards.scryfall.io {
 				header_up Host cards.scryfall.io
 				header_up User-Agent "PlaymatXMageImageCache/1.0 (+https://github.com/arcanite24/playmat)"
@@ -119,6 +101,8 @@
 			}
 		}
 		handle_path /img/backs/* {
+			@notRead not method GET HEAD
+			respond @notRead 405
 			reverse_proxy https://backs.scryfall.io {
 				header_up Host backs.scryfall.io
 				header_up User-Agent "PlaymatXMageImageCache/1.0 (+https://github.com/arcanite24/playmat)"
@@ -132,6 +116,8 @@
 			}
 		}
 		handle_path /img/api/* {
+			@notPost not method POST
+			respond @notPost 405
 			reverse_proxy https://api.scryfall.com {
 				header_up Host api.scryfall.com
 				header_up User-Agent "PlaymatXMageImageCache/1.0 (+https://github.com/arcanite24/playmat)"

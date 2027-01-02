@@ -225,7 +225,7 @@ describe('any-color and painful sources', () => {
     expect(manaOf(confluence, { anyColor: true, painful: true })).toEqual(['W', 'U', 'B', 'R', 'G']);
     expect(manaOf(cityOfBrass, { anyColor: true })).toBeNull();
     expect(manaOf({ rules: ['{T}: Add one mana of any color. Spend this mana only to cast creature spells.'] }, { anyColor: true })).toBeNull();
-    expect([manaTier({ subTypes: ['FOREST'] }), manaTier(signet), manaTier(painland), manaTier(cityOfBrass)]).toEqual([0, 1, 2, 2]);
+    expect([manaTier({ subTypes: ['FOREST'] }), manaTier(signet), manaTier(painland), manaTier(cityOfBrass)]).toEqual([0, 1, 3, 3]);
   });
 
   it('taps them after every plainer source', () => {
@@ -239,7 +239,22 @@ describe('any-color and painful sources', () => {
   });
 
   it('pays generic with a painland\'s free colorless', () => {
-    expect(nextTap({ generic: 1, colored: {} }, [{ id: 'wastes', colors: ['W', 'U', 'C'], isLand: true, tier: 2 }])).toMatchObject({ color: 'C' });
+    expect(nextTap({ generic: 1, colored: {} }, [{ id: 'wastes', colors: ['W', 'U', 'C'], isLand: true, tier: 3 }])).toMatchObject({ color: 'C' });
+  });
+
+  it('taps a land that is also a creature only when the rest cannot pay', () => {
+    const tierOf = (cardTypes: string[], permanent: object) => manaTier({ ...permanent, cardTypes } as Parameters<typeof manaTier>[0]);
+    const forest = { subTypes: ['FOREST'] };
+    expect([tierOf(['LAND'], forest), tierOf(['LAND', 'CREATURE'], forest), tierOf(['CREATURE'], { rules: ['{T}: Add {G}.'] })]).toEqual([0, 2, 0]);
+    expect([tierOf(['LAND', 'CREATURE'], tower), tierOf(['LAND', 'CREATURE'], painland)]).toEqual([2, 3]);
+
+    const earthbent: ManaSource = { ...land('earthbent', 'G'), tier: 2 };
+    // before a dual and an any-color land, which would otherwise be kept for their colors
+    expect(nextSource({ generic: 1, colored: {} }, [earthbent, land('dual', 'GW')])).toBe('dual');
+    expect(nextSource({ generic: 1, colored: {} }, [earthbent, { ...land('tower', 'WUBRG'), tier: 1 }])).toBe('tower');
+    // still tapped when the cost needs it, and after the plain land
+    expect(nextSource({ generic: 1, colored: { G: 1 } }, [earthbent, land('plains', 'W')])).toBe('plains');
+    expect(nextSource({ generic: 0, colored: { G: 1 } }, [earthbent, land('plains', 'W')])).toBe('earthbent');
   });
 
   it('answers the ability and color questions', () => {
@@ -311,5 +326,11 @@ describe('sources that add more than one mana (#235)', () => {
     expect(nextSource({ generic: 1, colored: {} }, [solRing(), land('plains', 'W')])).toBe('plains');
     // Sol Ring alone still pays it
     expect(nextSource({ generic: 1, colored: {} }, [solRing()])).toBe('sol');
+  });
+
+  it('ignores lands with mana activation costs or variable "for each" mana amounts (Cabal Coffers, Nykthos, filter lands)', () => {
+    expect(manaOf({ rules: ['{2}, {T}: Add {B} for each Swamp you control.'], cardTypes: ['LAND'] })).toBeNull();
+    expect(manaOf({ rules: ['{T}: Add {C}.', '{2}, {T}, Choose a color: Add an amount of mana of that color equal to your devotion to that color.'], cardTypes: ['LAND'] })).toBeNull();
+    expect(manaOf({ rules: ['{W/U}, {T}: Add {W}{W}, {W}{U}, or {U}{U}.'], cardTypes: ['LAND'] })).toBeNull();
   });
 });

@@ -295,6 +295,48 @@ describe('ChoicePanel', () => {
     expect(sent).toEqual([{ type: 'string', value: 'Goblin' }]);
   });
 
+  test('chooseChoice: shows relevant choices first with hints and a Show all toggle, while search checks everything', () => {
+    const { sent, onCommand } = answers();
+    const names = ['Angel', 'Beast', 'Cat', 'Dragon', 'Elf', 'Faerie', 'Goblin', 'Human', 'Insect', 'Vampire'];
+    const prompt = parsePrompt('GAME_CHOOSE_CHOICE', {
+      message: 'Choose a creature type',
+      choice: {
+        message: 'Choose a creature type',
+        choices: names,
+        required: true,
+        hintData: {
+          Goblin: ['2 on your board'],
+          Elf: ['4 in your deck'],
+        },
+        sortData: { Goblin: 0, Elf: 1 },
+      },
+    } as unknown as GameClientMessage);
+    render(<ChoicePanel prompt={prompt} onCommand={onCommand} />);
+
+    // Initially collapsed to the 2 relevant choices
+    expect(screen.getByText('Relevant to this match (2 of 10)')).toBeTruthy();
+    expect(screen.getByText('2 on your board')).toBeTruthy();
+    let options = Array.from(dialog('Choose a creature type').querySelectorAll<HTMLButtonElement>('[data-choice]'));
+    expect(options).toHaveLength(2);
+
+    // Search checks all options even while collapsed
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search choices' }), { target: { value: 'vamp' } });
+    options = Array.from(dialog('Choose a creature type').querySelectorAll<HTMLButtonElement>('[data-choice]'));
+    expect(options).toHaveLength(1);
+    expect(options[0].textContent).toContain('Vampire');
+
+    // Clearing search returns to collapsed relevant list; Show all reveals everything
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search choices' }), { target: { value: '' } });
+    fireEvent.click(button('Show all (10)'));
+    options = Array.from(dialog('Choose a creature type').querySelectorAll<HTMLButtonElement>('[data-choice]'));
+    expect(options).toHaveLength(10);
+    expect(options[0].textContent).toContain('Goblin');
+    expect(button('Show relevant only (2)')).toBeTruthy();
+
+    fireEvent.click(options[0]);
+    expect(sent).toEqual([{ type: 'string', value: 'Goblin' }]);
+  });
+
   test('can be hidden to look at the board and hand, preserving state and pausing choice keys (#476)', () => {
     const { sent, onCommand } = answers();
     const prompt = parsePrompt('GAME_GET_AMOUNT', { message: 'Choose X', min: 0, max: 5 });
@@ -449,6 +491,25 @@ describe('GameOverOverlay', () => {
     render(<GameOverOverlay message="Player bashalice is the winner" endInfo={null} myName="bashbob" onLeave={vi.fn()} />);
     expect(screen.getByRole('heading', { name: 'Defeat' })).toBeTruthy();
     expect(screen.getByText('You lost the game.')).toBeTruthy();
+  });
+
+  test('renders start errors instead of Draw when a game cannot start', () => {
+    render(
+      <GameOverOverlay
+        message="The game couldn't start on the Rust host: card not yet implemented in Playmat: Seven of Nine, Tertiary Adjunct"
+        endInfo={{
+          won: false,
+          gameInfo: 'The game could not start: card not yet implemented in Playmat: Seven of Nine, Tertiary Adjunct',
+          matchInfo: 'Match aborted.',
+          additionalInfo: 'The game could not start: card not yet implemented in Playmat: Seven of Nine, Tertiary Adjunct',
+        }}
+        myName="me"
+        onLeave={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('heading', { name: 'Game could not start' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Draw' })).toBeNull();
+    expect(screen.getAllByText(/Seven of Nine, Tertiary Adjunct/)).toHaveLength(1);
   });
 
   test('View board collapses the dimming overlay into a compact return bar and restores it (#427)', () => {

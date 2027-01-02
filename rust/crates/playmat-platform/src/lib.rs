@@ -19,7 +19,10 @@ pub mod decks;
 pub mod dice;
 pub mod event;
 pub mod game_api;
+pub mod gauntlet;
+pub mod image_warmer;
 pub mod ladder;
+pub mod ladder_roster;
 pub mod limited;
 pub mod lobby;
 pub mod payouts;
@@ -62,6 +65,8 @@ pub struct Platform {
     /// None until the file exists (the server writes it after its first start): the methods stay with Java
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_modified: Mutex<Option<SystemTime>>,
+    /// Card names implemented in `playmat-engine`, propagated into `Catalog` on load (wired by `playmat-gateway`).
+    engine_cards: RwLock<Option<Arc<std::collections::HashSet<String>>>>,
     /// db/web_decks.db (`XMAGE_PLATFORM_DECKS`); None leaves deck sync to Java
     decks: Option<DeckStore>,
     imports: DeckImports,
@@ -139,6 +144,10 @@ impl Platform {
         if let (Some(lad), Some(cm)) = (&ladder, &career_modes) {
             lad.set_career(cm.pool().clone());
         }
+        if let (Some(lad), Some(sess)) = (&ladder, &sessions) {
+            let roster = lad.roster();
+            sess.set_bot_persona_lookup(Arc::new(move |name| roster.persona_look_by_name(name)));
+        }
         if let Some(s) = &solo {
             let packs_dir = s.packs_dir().to_path_buf();
             if let Some(cm) = &career_modes {
@@ -161,6 +170,7 @@ impl Platform {
             catalog_path: catalog,
             catalog: RwLock::new(None),
             catalog_modified: Mutex::new(None),
+            engine_cards: RwLock::new(None),
             decks,
             imports: DeckImports::new(),
             admin,
@@ -325,21 +335,112 @@ impl Platform {
         outcome: &lobby::MatchEndOutcome,
         reason: &str,
         turns: u32,
+        summary: &Value,
     ) -> bool {
-        let career_meta = outcome.options.get("career").filter(|v| v.is_object());
-        let explicit_payout = outcome.options.get("careerPayout").and_then(Value::as_bool) == Some(true)
-            || outcome.options.get("payout").is_some_and(|v| v.is_object());
-        if career_meta.is_none() && !explicit_payout {
+        if self.sessions.as_ref().is_some_and(|s| s.config.career_env_off) {
             return false;
         }
+        if outcome.options.get("noCareerPayout").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let all_humans: Vec<&lobby::SeatScore> = outcome.seats.iter().filter(|s| s.human).collect();
+        if all_humans.is_empty() {
+            return false;
+        }
+        let career_meta = outcome.options.get("career").filter(|v| v.is_object());
 
         let now = session::now_ms();
         let (day, _) = career::utc_day_and_week(now);
-        let all_humans: Vec<&lobby::SeatScore> = outcome.seats.iter().filter(|s| s.human).collect();
-        let kind_str = career_meta
-            .and_then(|c| c.get("kind"))
-            .and_then(Value::as_str)
-            .unwrap_or(if all_humans.len() > 1 { "person" } else { "ai" });
+        let default_kind = if outcome.seats.len() > 2 {
+            "pod"
+        } else if all_humans.len() > 1 {
+            "person"
+        } else {
+            "ai"
+        };
+        let kind_str = career_meta.and_then(|c| c.get("kind")).and_then(Value::as_str).unwrap_or(default_kind);
+
+        let extract_tally =
+            |report: Option<&Value>, won: bool| -> (std::collections::BTreeMap<String, i64>, Vec<payouts::Moment>) {
+                let mut counters = std::collections::BTreeMap::new();
+                let mut moments = Vec::new();
+                if let Some(rep) = report {
+                    if let Some(map) = rep.get("counters").and_then(Value::as_object) {
+                        for (k, v) in map {
+                            if let Some(n) = v.as_i64() {
+                                counters.insert(k.clone(), n);
+                            }
+                        }
+                    }
+                    if let Some(arr) = rep.get("moments").and_then(Value::as_array) {
+                        for m in arr {
+                            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                                moments.push(payouts::Moment {
+                                    id: id.to_string(),
+                                    value: m.get("value").and_then(Value::as_i64).unwrap_or(0),
+                                    turn: m.get("turn").and_then(Value::as_i64).unwrap_or(0),
+                                });
+                            }
+                        }
+                    }
+                    let life = rep.get("life").and_then(Value::as_i64).unwrap_or(0);
+                    let starting_life = rep.get("startingLife").and_then(Value::as_i64).unwrap_or(20);
+                    let lowest = rep.get("lowestLife").and_then(Value::as_i64).unwrap_or(life).min(life);
+                    counters.insert("turns".into(), i64::from(turns));
+                    counters.insert("life_at_end".into(), life);
+                    if won {
+                        if counters.get("max_attacker_power").copied().unwrap_or(0) >= 5 {
+                            *counters.entry("wins_power5".into()).or_insert(0) += 1;
+                        }
+                        if lowest >= 10 {
+                            *counters.entry("wins_healthy".into()).or_insert(0) += 1;
+                        }
+                        if life == 1 {
+                            counters.insert("won_at_one_life".into(), 1);
+                        }
+                        if lowest <= 5 {
+                            counters.insert("won_from_five_life".into(), 1);
+                        }
+                        if counters.get("damage_taken").copied().unwrap_or(0) == 0 {
+                            counters.insert("won_flawless".into(), 1);
+                        }
+                        if life > starting_life {
+                            counters.insert("won_above_starting_life".into(), 1);
+                        }
+                        if counters.get("creature_spells").copied().unwrap_or(0) == 0 {
+                            counters.insert("won_without_creatures".into(), 1);
+                        }
+                        if counters.get("my_turns").copied().unwrap_or(0) <= 4 {
+                            counters.insert("won_by_turn_four".into(), 1);
+                        }
+                        if let Some(opps) = rep.get("opponents").and_then(Value::as_array) {
+                            for opp in opps {
+                                let olife = opp.get("life").and_then(Value::as_i64).unwrap_or(0);
+                                let opoison = opp.get("poison").and_then(Value::as_i64).unwrap_or(0);
+                                let olib = opp.get("library").and_then(Value::as_i64).unwrap_or(1);
+                                if opoison >= 10 {
+                                    counters.insert("won_by_poison".into(), 1);
+                                } else if olib == 0 && olife > 0 {
+                                    counters.insert("won_by_mill".into(), 1);
+                                }
+                                if olife <= -10 {
+                                    counters.insert("won_overkill".into(), 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                (counters, moments)
+            };
+
+        let seat_report = |user: &str| -> Option<&Value> {
+            let lower = user.to_lowercase();
+            summary
+                .get("talliesByName")
+                .and_then(|m| m.get(&lower))
+                .or_else(|| (all_humans.len() == 1).then(|| summary.get("tally")).flatten())
+                .filter(|v| v.is_object())
+        };
 
         if let Some(admin) = &self.admin {
             let event = if let Some(raw_payout) = outcome.options.get("payout").filter(|v| v.is_object()) {
@@ -352,9 +453,12 @@ impl Platform {
                     .or_else(|| all_humans.first().map(|s| s.player_name.clone()))
                     .unwrap_or_default();
                 let won = outcome.match_winner.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(&user));
+                let (counters, moments) = extract_tally(seat_report(&user), won);
+                let match_key =
+                    if outcome.table_id.is_empty() { game_id.to_string() } else { outcome.table_id.clone() };
                 Some(payouts::Event {
                     event: "matchEnded".into(),
-                    key: game_id.to_string(),
+                    key: match_key,
                     at: now,
                     day: day.clone(),
                     xp_percent: 100,
@@ -369,8 +473,8 @@ impl Platform {
                     finished: None,
                     won,
                     turns: i64::from(turns),
-                    counters: Default::default(),
-                    moments: Vec::new(),
+                    counters,
+                    moments,
                 })
             } else {
                 let seats: Vec<payouts::Seat> = all_humans
@@ -378,13 +482,14 @@ impl Platform {
                     .map(|s| {
                         let won =
                             outcome.match_winner.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(&s.player_name));
+                        let (counters, moments) = extract_tally(seat_report(&s.player_name), won);
                         payouts::Seat {
                             user: s.player_name.clone(),
                             won,
                             match_won: won,
                             counted: true,
-                            counters: Default::default(),
-                            moments: Vec::new(),
+                            counters,
+                            moments,
                         }
                     })
                     .collect();
@@ -412,6 +517,18 @@ impl Platform {
             };
             if let Some(ev) = event {
                 if let Some(paid) = admin.record_and_pay_standalone_event(&ev).await {
+                    if paid {
+                        if let (Some(cm_mgr), Some(cm)) = (&self.career_modes, career_meta) {
+                            let user = cm
+                                .get("user")
+                                .and_then(Value::as_str)
+                                .or_else(|| all_humans.first().map(|s| s.player_name.as_str()))
+                                .unwrap_or_default();
+                            let opp = cm.get("opponent").and_then(Value::as_str);
+                            let won = outcome.match_winner.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(user));
+                            cm_mgr.record_mode_outcome(user, kind_str, opp, won, turns, now).await;
+                        }
+                    }
                     return paid;
                 }
             }
@@ -424,11 +541,78 @@ impl Platform {
                 let game_key = format!("{game_id}/{}", seat.player_name.to_lowercase());
                 if cm_mgr.record_match_payout(&seat.player_name, &game_key, kind_str, won, turns, reason).await {
                     any_paid = true;
+                    if let Some(cm) = career_meta {
+                        let opp = cm.get("opponent").and_then(Value::as_str);
+                        cm_mgr.record_mode_outcome(&seat.player_name, kind_str, opp, won, turns, now).await;
+                    }
                 }
             }
             return any_paid;
         }
         false
+    }
+
+    /// Dispatches a forfeit loss when a player leaves a competitive table during `SIDEBOARDING`.
+    async fn record_sideboarding_forfeit(
+        &self,
+        table_id: &str,
+        leaver: &str,
+        options: &Value,
+        seat_names: &[String],
+        winner: &str,
+    ) {
+        let seats_basic: Vec<(String, bool)> =
+            seat_names.iter().map(|n| (n.clone(), n.eq_ignore_ascii_case(leaver))).collect();
+        if let Some(ladder) = &self.ladder {
+            ladder.finish_match(table_id, table_id, Some(winner), options, &seats_basic, 0).await;
+        }
+        let wins_needed = options.get("winsNeeded").and_then(Value::as_u64).unwrap_or(2).clamp(1, 5) as i32;
+        let tid = options.get("tournamentId").and_then(Value::as_str);
+        let mid = options
+            .get("tournamentMatchId")
+            .or_else(|| options.get("matchId"))
+            .and_then(Value::as_str)
+            .unwrap_or(table_id);
+        let seat_wins: Vec<(String, i32)> = seat_names
+            .iter()
+            .map(|n| (n.clone(), if !winner.is_empty() && n.eq_ignore_ascii_case(winner) { wins_needed } else { 0 }))
+            .collect();
+        let winner_opt = (!winner.is_empty()).then_some(winner);
+        self.events.record_match_result_by_names(tid, mid, winner_opt, &seat_wins);
+        let forfeit_outcome = lobby::MatchEndOutcome {
+            table_id: table_id.to_string(),
+            match_id: options
+                .get("tournamentMatchId")
+                .or_else(|| options.get("matchId"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            table_name: String::new(),
+            game_type: String::new(),
+            deck_type: String::new(),
+            options: options.clone(),
+            seats: seat_names
+                .iter()
+                .map(|n| lobby::SeatScore {
+                    player_name: n.clone(),
+                    human: n.eq_ignore_ascii_case(leaver),
+                    wins: if !winner.is_empty() && n.eq_ignore_ascii_case(winner) { wins_needed as usize } else { 0 },
+                })
+                .collect(),
+            wins_needed: wins_needed as usize,
+            match_over: true,
+            match_winner: winner_opt.map(str::to_string),
+            finished: None,
+        };
+        let _ = self
+            .record_standalone_career_payout(table_id, &forfeit_outcome, "forfeit", 0, &serde_json::json!({}))
+            .await;
+    }
+
+    pub fn set_engine_cards(&self, names: Arc<std::collections::HashSet<String>>) {
+        *self.engine_cards.write().unwrap() = Some(names.clone());
+        if let Some(catalog) = self.catalog.read().unwrap().as_ref() {
+            catalog.set_engine_cards(Some(names));
+        }
     }
 
     /// Loads the catalog from `catalog_path` if the file exists and has changed since the last load.
@@ -448,6 +632,7 @@ impl Platform {
                     catalog.card_rows(),
                     catalog.stamp
                 );
+                catalog.set_engine_cards(self.engine_cards.read().unwrap().clone());
                 let catalog = Arc::new(catalog);
                 if let Some(admin) = &self.admin {
                     admin.set_catalog(catalog.clone());
@@ -497,6 +682,12 @@ impl Handlers for Platform {
         matches!(method, "deckImportFromUrl" | "githubFinish" | "oidcFinish" | "adminDiscordTest")
     }
 
+    fn session_ended(&self, caller: &Caller) {
+        if let Some(games) = &self.games {
+            games.evict_connection(caller.connection);
+        }
+    }
+
     async fn call(&self, caller: &Caller, request: &Request) -> Outcome {
         if CATALOG_META_METHODS.contains(&request.method.as_str()) {
             return self.catalog_meta_call(&request.method).await;
@@ -525,7 +716,22 @@ impl Handlers for Platform {
             return outcome;
         }
         if let Some(lobby) = self.lobby.as_ref().filter(|l| l.handles(&request.method)) {
+            let sideboarding_forfeit = if request.method == "roomLeaveTableOrTournament" {
+                match (request.params.get(2).and_then(Value::as_str), caller.user.as_deref()) {
+                    (Some(tid), Some(user)) if !tid.is_empty() => lobby
+                        .sideboarding_competitive_info(tid, user)
+                        .map(|info| (tid.to_string(), user.to_string(), info)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let outcome = lobby.call(caller, request).await;
+            if let (Outcome::Result(_), Some((tid, leaver, (options, seat_names, winner)))) =
+                (&outcome, sideboarding_forfeit)
+            {
+                self.record_sideboarding_forfeit(&tid, &leaver, &options, &seat_names, &winner).await;
+            }
             if matches!(request.method.as_str(), "deckSubmit" | "submitDeck" | "roomLeaveTableOrTournament") {
                 self.flush_event_callbacks();
             }
@@ -533,7 +739,7 @@ impl Handlers for Platform {
         }
         if let Some(games) = self.games.as_ref().filter(|g| g.handles(&request.method)) {
             let outcome = games.call(caller, request).await;
-            if request.method == "hostGameTurn" {
+            if request.method == "hostGameTurn" && matches!(outcome, Outcome::Result(_)) {
                 if let Some(solo) = &self.solo {
                     let gid = request.params.first().and_then(Value::as_str).unwrap_or("");
                     let turn = request.params.get(2).and_then(Value::as_i64).unwrap_or(0);
@@ -567,7 +773,8 @@ impl Handlers for Platform {
                 let Some(Value::String(link)) = request.params.first() else {
                     return Outcome::error(INVALID_PARAMS, "Parameter 1 (url) must be a string");
                 };
-                return self.imports.import(link, &caller.connection.to_string()).await;
+                let rate_key = deck_import_rate_key(caller);
+                return self.imports.import(link, &rate_key).await;
             }
             _ => {}
         }
@@ -637,6 +844,13 @@ impl Handlers for Platform {
             _ => self.call(caller, request).await,
         }
     }
+}
+
+fn deck_import_rate_key(caller: &Caller) -> String {
+    if let Some(user) = caller.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        return format!("user:{}", user.to_ascii_lowercase());
+    }
+    format!("ip:{}", caller.ip.trim().to_ascii_lowercase())
 }
 
 fn default_tournament_bot_deck(seat_idx: usize) -> Vec<String> {
@@ -767,6 +981,8 @@ fn flush_event_callbacks_inner(
                             "winsNeeded": wins_needed,
                             "limited": limited,
                             "rollbackTurnsAllowed": false,
+                            "noPractice": true,
+                            "noAdvice": true,
                         });
                         let seats = vec![
                             lobby::SeatLaunch {
@@ -790,7 +1006,10 @@ fn flush_event_callbacks_inner(
                             options,
                             seats,
                         ) {
-                            Ok(ids) => launched.push(ids),
+                            Ok((table_id, game_id)) => {
+                                events.register_launched_pairing(tid, match_id, &table_id);
+                                launched.push((table_id, game_id));
+                            }
                             Err(e) => warn!("Tournament pairing {match_id} could not start: {e}"),
                         }
                     }
@@ -807,6 +1026,7 @@ fn flush_event_callbacks_inner(
                                 continue;
                             }
                         }
+                        events.register_launched_pairing(tid, match_id, "bot-sim");
                         let (mut d1, c1, s1) = solo::extract_sim_deck(Some(&p1_deck), false);
                         if d1.is_empty() {
                             d1 = default_tournament_bot_deck(0);
@@ -881,6 +1101,7 @@ fn flush_event_callbacks_inner(
                         } else {
                             (p2_id.as_str(), 0, wins_needed as i32)
                         };
+                        events.register_launched_pairing(tid, match_id, "bot-sim");
                         events.record_match_result(Some(tid), match_id, Some(winner), w1, w2);
                     }
                 }
@@ -943,7 +1164,7 @@ mod coverage_tests {
             playmat_protocol::methods().len(),
             missing
         );
-        assert_eq!(playmat_protocol::methods().len(), 304);
+        assert_eq!(playmat_protocol::methods().len(), 308);
     }
 
     #[tokio::test]
@@ -1190,6 +1411,8 @@ mod coverage_tests {
                 r1_game_id = ev["objectId"].as_str().unwrap().to_string();
                 r1_match_id = ev["data"]["matchId"].as_str().unwrap().to_string();
                 assert_eq!(ev["data"]["tournamentId"], tid);
+                assert!(ev["data"]["noPractice"].is_string());
+                assert!(ev["data"]["noAdvice"].is_string());
             }
             methods.push(m);
         }
@@ -1216,10 +1439,36 @@ mod coverage_tests {
         assert!(r2_methods.contains(&"HOST_GAME".to_string()));
         assert!(r2_methods.contains(&"START_GAME".to_string()));
 
-        // Also verify Platform::call("hostGameTurn") persists to solo_turns
+        // External callers cannot invoke hostGame* callbacks or gameWatchers without auth
+        for method in ["hostGameEnded", "hostGameTurn", "hostGameAssisted"] {
+            assert!(matches!(
+                platform
+                    .call(
+                        &alice,
+                        &Request {
+                            id: Some(json!(5)),
+                            method: method.into(),
+                            params: vec![json!("g-plat-turn"), json!("tok"), json!(3), json!("p-alice"), json!({})],
+                        },
+                    )
+                    .await,
+                Outcome::Error { .. }
+            ));
+        }
+        assert!(matches!(
+            platform
+                .call(
+                    &Caller::default(),
+                    &Request { id: Some(json!(5)), method: "gameWatchers".into(), params: vec![json!("g-plat-turn")] },
+                )
+                .await,
+            Outcome::Error { code: playmat_protocol::jsonrpc::NOT_AUTHORIZED, .. }
+        ));
+
+        // Internal standalone host caller (Caller::default()) still persists hostGameTurn to solo_turns
         let _ = platform
             .call(
-                &alice,
+                &Caller::default(),
                 &Request {
                     id: Some(json!(5)),
                     method: "hostGameTurn".into(),
@@ -1228,7 +1477,7 @@ mod coverage_tests {
                         json!("tok"),
                         json!(3),
                         json!("p-alice"),
-                        json!({"turn": 3, "calls": []}),
+                        json!({"turn": 3, "start": {"seats": [{"name": "Alice", "human": true}]}, "calls": []}),
                     ],
                 },
             )
@@ -1371,5 +1620,321 @@ mod coverage_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sim.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn standalone_career_payout_records_table_key_and_tallies_for_career_and_casual() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("playmat-payout-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let career_db = dir.join("career.db");
+        let views_path = dir.join("views.json");
+        std::fs::write(&views_path, r#"{"quests":[],"achievements":[],"opponents":[],"cosmetics":[]}"#).unwrap();
+
+        let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(&career_db).create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        for stmt in [
+            "CREATE TABLE IF NOT EXISTS profile (user TEXT PRIMARY KEY, created INTEGER NOT NULL, starter TEXT NOT NULL DEFAULT '', coins INTEGER NOT NULL DEFAULT 0, xp INTEGER NOT NULL DEFAULT 0, wins INTEGER NOT NULL DEFAULT 0, losses INTEGER NOT NULL DEFAULT 0, wc_common INTEGER NOT NULL DEFAULT 0, wc_uncommon INTEGER NOT NULL DEFAULT 0, wc_rare INTEGER NOT NULL DEFAULT 0, wc_mythic INTEGER NOT NULL DEFAULT 0, pack_tokens INTEGER NOT NULL DEFAULT 0, level_paid INTEGER NOT NULL DEFAULT 1, quest_day TEXT, reroll_day TEXT, count_ai_games INTEGER NOT NULL DEFAULT 0, show_progress INTEGER NOT NULL DEFAULT 1, quest_week TEXT, capsule_tokens INTEGER NOT NULL DEFAULT 0, quest_pref TEXT NOT NULL DEFAULT 'any')",
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS cards (user TEXT NOT NULL, set_code TEXT NOT NULL, card_number TEXT NOT NULL, name TEXT NOT NULL, rarity TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (user, set_code, card_number))",
+            "CREATE TABLE IF NOT EXISTS stats (user TEXT NOT NULL, counter TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY (user, counter))",
+            "CREATE TABLE IF NOT EXISTS quests (user TEXT NOT NULL, slot INTEGER NOT NULL, quest TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, assigned TEXT NOT NULL, PRIMARY KEY (user, slot))",
+            "CREATE TABLE IF NOT EXISTS achievements (user TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (user, id))",
+            "CREATE TABLE IF NOT EXISTS unlocks (user TEXT NOT NULL, kind TEXT NOT NULL, item TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (user, kind, item))",
+            "CREATE TABLE IF NOT EXISTS weekly (user TEXT NOT NULL, week TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user, week))",
+            "CREATE TABLE IF NOT EXISTS daily (user TEXT NOT NULL, day TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0, games INTEGER NOT NULL DEFAULT 0, person_games INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user, day))",
+            "CREATE TABLE IF NOT EXISTS payouts (match_key TEXT PRIMARY KEY, user TEXT NOT NULL, at INTEGER NOT NULL, opponent TEXT NOT NULL, won INTEGER NOT NULL, coins INTEGER NOT NULL, xp INTEGER NOT NULL, note TEXT)",
+            "CREATE TABLE IF NOT EXISTS pair_games (day TEXT NOT NULL, pair TEXT NOT NULL, games INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, pair))",
+            "CREATE TABLE IF NOT EXISTS token_log (user TEXT NOT NULL, at INTEGER NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS progress_games (game_key TEXT PRIMARY KEY, user TEXT NOT NULL, at INTEGER NOT NULL, details TEXT, kind TEXT, won INTEGER, coins INTEGER NOT NULL DEFAULT 0, xp INTEGER NOT NULL DEFAULT 0, reason TEXT, revoked INTEGER NOT NULL DEFAULT 0)",
+            "INSERT OR IGNORE INTO meta (key, value) VALUES ('secret', 'test-secret')",
+            "INSERT OR IGNORE INTO profile (user, created) VALUES ('alice', 1000)",
+        ] {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        drop(pool);
+
+        let admin_db = dir.join("web_admin.db");
+        {
+            let apool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&admin_db).create_if_missing(true))
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS `admin_setting` (`name` VARCHAR PRIMARY KEY, `value` VARCHAR, `changedBy` VARCHAR, `changedAt` BIGINT)",
+            )
+            .execute(&apool)
+            .await
+            .unwrap();
+        }
+        let mut stores = admin::AdminStores::open(&admin_db, None, "").await.unwrap();
+        stores.add_career_views(&views_path);
+        let content_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Mage.Server/src/main/resources/career");
+        stores.add_career(&career_db, Some(&content_dir)).await.unwrap();
+
+        let sessions = session::SessionManager::in_memory(session::ServerConfig::default()).await.unwrap();
+        let platform = Platform::with_sessions(None, None, Some(stores), Some(sessions));
+
+        let alice = Caller { user: Some("Alice".into()), account: true, ..Caller::default() };
+        let outcome = lobby::MatchEndOutcome {
+            table_id: "table-123".into(),
+            match_id: None,
+            table_name: "Career".into(),
+            game_type: "Commander".into(),
+            deck_type: "Commander".into(),
+            options: json!({"career": {"user": "Alice", "kind": "ladder", "opponent": "bot-ember-commander", "tier": 2}}),
+            seats: vec![
+                lobby::SeatScore { player_name: "Alice".into(), human: true, wins: 1 },
+                lobby::SeatScore { player_name: "Bot".into(), human: false, wins: 0 },
+            ],
+            wins_needed: 1,
+            match_over: true,
+            match_winner: Some("Alice".into()),
+            finished: None,
+        };
+        let summary = json!({
+            "tally": {
+                "counters": {"tokens_created": 4, "my_turns": 6, "spells": 9},
+                "moments": [{"id": "big_hit", "value": 12, "turn": 5}],
+                "life": 35,
+                "startingLife": 40,
+                "lowestLife": 28,
+                "opponents": [{"life": 0, "poison": 0, "library": 40}]
+            },
+            "talliesByName": {
+                "alice": {
+                    "counters": {"tokens_created": 4, "my_turns": 6, "spells": 9},
+                    "moments": [{"id": "big_hit", "value": 12, "turn": 5}],
+                    "life": 35,
+                    "startingLife": 40,
+                    "lowestLife": 28,
+                    "opponents": [{"life": 0, "poison": 0, "library": 40}]
+                }
+            }
+        });
+        assert!(platform.record_standalone_career_payout("game-123", &outcome, "over", 12, &summary).await);
+        let res = platform
+            .admin
+            .as_ref()
+            .unwrap()
+            .call(
+                &alice,
+                &Request { id: Some(json!(1)), method: "careerGameResult".into(), params: vec![json!("table-123")] },
+                true,
+            )
+            .await;
+        assert!(
+            matches!(res, Outcome::Result(ref v) if v.is_object()),
+            "expected careerGameResult(table-123), got {res:?}"
+        );
+
+        // Non-Career game (no career meta) also pays out XP/coins and records stats.
+        let casual = lobby::MatchEndOutcome {
+            table_id: "table-casual".into(),
+            match_id: None,
+            table_name: "Casual".into(),
+            game_type: "Commander".into(),
+            deck_type: "Commander".into(),
+            options: json!({}),
+            seats: vec![
+                lobby::SeatScore { player_name: "Alice".into(), human: true, wins: 1 },
+                lobby::SeatScore { player_name: "Bot1".into(), human: false, wins: 0 },
+                lobby::SeatScore { player_name: "Bot2".into(), human: false, wins: 0 },
+            ],
+            wins_needed: 1,
+            match_over: true,
+            match_winner: Some("Alice".into()),
+            finished: None,
+        };
+        assert!(platform.record_standalone_career_payout("game-casual", &casual, "over", 10, &summary).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn security_session_ended_evicts_playbacks_and_deck_import_recent() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use serde_json::json;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("playmat-evict-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let replay_path = dir.join("evict-game.ndjson.gz");
+        {
+            let file = std::fs::File::create(&replay_path).unwrap();
+            let mut gz = GzEncoder::new(file, Compression::default());
+            writeln!(gz, r#"{{"info":{{"gameId":"evict-game","players":[]}}}}"#).unwrap();
+            writeln!(gz, r#"{{"t":1,"log":{{"message":"turn 1"}}}}"#).unwrap();
+            gz.finish().unwrap();
+        }
+
+        let sessions = session::SessionManager::in_memory(session::ServerConfig::default()).await.unwrap();
+        let events = event::EventManager::new();
+        let lobby = lobby::LobbyManager::in_memory(sessions.clone(), events.clone()).await.unwrap();
+        let games = game_api::GameManager::new(dir.clone(), sessions.clone(), lobby.clone());
+        let platform =
+            Platform::with_services(None, None, None, events, Some(sessions), Some(lobby), Some(games.clone()), None);
+
+        let caller = Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 42, ..Caller::default() };
+        assert_eq!(
+            games
+                .call(
+                    &caller,
+                    &Request { id: Some(json!(1)), method: "replayInit".into(), params: vec![json!("evict-game")] }
+                )
+                .await,
+            Outcome::Result(json!(true))
+        );
+        platform.imports.record_rate_hit_for_test("user:alice");
+        assert!(platform.imports.has_recent_for_test("user:alice"));
+
+        platform.session_ended(&caller);
+        assert!(
+            platform.imports.has_recent_for_test("user:alice"),
+            "session_ended must not clear deck import rate-limit state"
+        );
+        assert_eq!(
+            games
+                .call(
+                    &caller,
+                    &Request { id: Some(json!(2)), method: "replayNext".into(), params: vec![json!("evict-game")] }
+                )
+                .await,
+            Outcome::Result(json!(false))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn security_no_career_payout_and_deck_import_rate_key() {
+        use serde_json::json;
+
+        let sessions = session::SessionManager::in_memory(session::ServerConfig::default()).await.unwrap();
+        let cm = career_modes::CareerModesManager::in_memory(sessions.clone()).await.unwrap();
+        let platform = Platform::with_all_services(
+            None,
+            None,
+            None,
+            event::EventManager::new(),
+            Some(sessions),
+            None,
+            None,
+            None,
+            None,
+            Some(cm),
+            None,
+        );
+        let outcome = lobby::MatchEndOutcome {
+            table_id: "puzzle-table".into(),
+            match_id: None,
+            table_name: "Puzzle".into(),
+            game_type: "Two Player Duel".into(),
+            deck_type: "Constructed - Standard".into(),
+            options: json!({"noCareerPayout": true, "career": {"user": "Alice", "kind": "puzzle"}}),
+            seats: vec![
+                lobby::SeatScore { player_name: "Alice".into(), human: true, wins: 1 },
+                lobby::SeatScore { player_name: "Bot".into(), human: false, wins: 0 },
+            ],
+            wins_needed: 1,
+            match_over: true,
+            match_winner: Some("Alice".into()),
+            finished: None,
+        };
+        assert!(!platform.record_standalone_career_payout("puzzle-game", &outcome, "over", 4, &json!({})).await);
+
+        let a1 = Caller { user: Some("  Alice ".into()), ip: "10.0.0.1".into(), connection: 1, ..Caller::default() };
+        let a2 = Caller { user: Some("alice".into()), ip: "10.0.0.2".into(), connection: 2, ..Caller::default() };
+        assert_eq!(deck_import_rate_key(&a1), "user:alice");
+        assert_eq!(deck_import_rate_key(&a1), deck_import_rate_key(&a2));
+
+        let anon = Caller { user: None, ip: "192.0.2.5".into(), connection: 3, ..Caller::default() };
+        let blank = Caller { user: Some("   ".into()), ip: "192.0.2.5".into(), connection: 4, ..Caller::default() };
+        assert_eq!(deck_import_rate_key(&anon), "ip:192.0.2.5");
+        assert_eq!(deck_import_rate_key(&blank), "ip:192.0.2.5");
+    }
+
+    #[tokio::test]
+    async fn security_sideboarding_leave_records_competitive_forfeit() {
+        use serde_json::json;
+
+        let sessions = session::SessionManager::in_memory(session::ServerConfig::default()).await.unwrap();
+        let events = event::EventManager::new();
+        let lobby = lobby::LobbyManager::in_memory(sessions.clone(), events.clone()).await.unwrap();
+        let games = game_api::GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = solo::SoloManager::in_memory(sessions.clone(), lobby.clone(), games.clone()).await.unwrap();
+        let ladder = ladder::LadderManager::in_memory(sessions.clone(), lobby.clone(), solo.clone()).await.unwrap();
+        let cm = career_modes::CareerModesManager::in_memory(sessions.clone()).await.unwrap();
+        let platform = Platform::with_all_services(
+            None,
+            None,
+            None,
+            events,
+            Some(sessions.clone()),
+            Some(lobby.clone()),
+            Some(games),
+            Some(solo),
+            Some(ladder.clone()),
+            Some(cm),
+            None,
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx);
+        let alice = Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 1, ..Caller::default() };
+        sessions
+            .call(
+                &alice,
+                &Request {
+                    id: Some(json!(1)),
+                    method: "connectUser".into(),
+                    params: vec![json!("Alice"), json!(""), json!("s1")],
+                },
+            )
+            .await;
+
+        let deck = json!({"name": "Inline", "cards": [{"cardName": "Mountain", "amount": 60}]});
+        let Outcome::Result(lp) = platform
+            .call(
+                &alice,
+                &Request {
+                    id: Some(json!(2)),
+                    method: "ladderPlay".into(),
+                    params: vec![json!("standard"), deck, json!("bo3")],
+                },
+            )
+            .await
+        else {
+            panic!("expected ladderPlay bo3");
+        };
+        let tid = lp["tableId"].as_str().unwrap().to_string();
+        let gid = lp["gameId"].as_str().unwrap().to_string();
+
+        // Finish game 1 so the BO3 table enters SIDEBOARDING
+        let mid = lobby.record_game_result(&gid, Some("Alice"), "over", 5, None, &[]).await.unwrap();
+        assert!(!mid.match_over);
+        assert_eq!(lobby.table_by_id(&tid).unwrap().state, "SIDEBOARDING");
+
+        // Leaving during SIDEBOARDING records a forfeit loss on the ladder
+        let leave = platform
+            .call(
+                &alice,
+                &Request {
+                    id: Some(json!(3)),
+                    method: "roomLeaveTableOrTournament".into(),
+                    params: vec![json!("s1"), json!(lobby::MAIN_ROOM_ID), json!(tid)],
+                },
+            )
+            .await;
+        assert!(matches!(leave, Outcome::Result(_)));
+
+        let Outcome::Result(res) = platform
+            .call(&alice, &Request { id: Some(json!(4)), method: "ladderResult".into(), params: vec![json!(tid)] })
+            .await
+        else {
+            panic!("expected ladderResult");
+        };
+        assert_eq!(res["status"], json!("lost"));
     }
 }

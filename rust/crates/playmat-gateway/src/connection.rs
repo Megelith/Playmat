@@ -18,7 +18,7 @@ use playmat_protocol::Access;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -40,6 +40,13 @@ const HANDSHAKE_HEADERS: [&str; 10] = [
     "x-real-ip",
 ];
 
+/// one tracked entry waiting for a reply from Java
+struct PendingEntry {
+    /// original client request id to restore on reply (None for gateway-originated requests)
+    orig_id: Option<Value>,
+    kind: Pending,
+}
+
 /// what the gateway is waiting for in a reply from Java
 enum Pending {
     /// a call routed to both: Java's answer goes to the client, the Rust one is compared with it
@@ -51,7 +58,7 @@ enum Pending {
     /// gameStateResync answered by the gateway, passed on to Java as gameResync to send the open question again
     Resync { had_state: bool },
     /// a call the gateway made itself; the reply is not passed on
-    Whoami,
+    Whoami { generation: u64 },
     /// a call the gateway made itself whose reply nobody needs
     Ignore,
 }
@@ -60,8 +67,12 @@ struct Shared {
     caller: Mutex<Caller>,
     /// false from a login until Java says whose session it is (`sessionUserName`): calls answered here wait for it
     identified: tokio::sync::watch::Sender<bool>,
+    /// incremented on each login and logout so stale `sessionUserName` replies are ignored
+    login_gen: AtomicU64,
+    /// monotonic sequence for gateway-assigned upstream JSON-RPC ids (`gw:<n>`)
+    next_gw_id: AtomicU64,
     states: Mutex<GameStates>,
-    pending: Mutex<HashMap<String, Pending>>,
+    pending: Mutex<HashMap<String, PendingEntry>>,
     queued_bytes: AtomicUsize,
     limit: Mutex<RateLimit>,
     /// the Rust host's callbacks for this connection, numbered and patched before they go out
@@ -103,12 +114,33 @@ fn id_key(id: &Value) -> String {
     id.to_string()
 }
 
-const WHOAMI_ID: &str = "gw:whoami";
-const CAPS_ID: &str = "gw:capabilities";
+const GW_ID_PREFIX: &str = "gw:";
+const MAX_CHAT_MESSAGE_CHARS: usize = 500;
+
+fn next_gw_id(shared: &Shared) -> String {
+    let n = shared.next_gw_id.fetch_add(1, Ordering::Relaxed);
+    format!("{GW_ID_PREFIX}{n}")
+}
+
+fn is_reserved_client_id(id: &Value) -> bool {
+    id.as_str().is_some_and(|s| s.starts_with(GW_ID_PREFIX))
+}
 
 fn next_connection() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn join_forwarded_for(headers: &HeaderMap) -> Option<String> {
+    let values: Vec<&str> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+pub(crate) fn extract_signed_on(headers: &HeaderMap, header_name: Option<&str>, strip_domain: bool) -> Option<String> {
+    let hdr = header_name?;
+    let raw = headers.get(hdr).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())?;
+    let value = if strip_domain { raw.split_once('@').map(|(user, _)| user.trim()).unwrap_or(raw) } else { raw };
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Runs one connection until either side closes.
@@ -116,9 +148,10 @@ pub async fn run(app: Arc<App>, client: HttpWebSocket, peer: IpAddr, headers: He
     let metrics = &app.metrics;
     Metrics::add(&metrics.connections_total, 1);
     metrics.connections_open.fetch_add(1, Ordering::Relaxed);
+    let xff_joined = join_forwarded_for(&headers);
     let ip = crate::net::client_ip(
         peer,
-        headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+        xff_joined.as_deref(),
         headers.get("x-real-ip").and_then(|v| v.to_str().ok()),
         &app.config.trusted_proxies,
     );
@@ -126,9 +159,7 @@ pub async fn run(app: Arc<App>, client: HttpWebSocket, peer: IpAddr, headers: He
 
     let trusted = app.config.trusted_proxies.iter().any(|proxy| proxy.contains(peer));
     let signed_on = if trusted {
-        app.sessions.config.trusted_header.as_deref().and_then(|hdr| {
-            headers.get(hdr).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        })
+        extract_signed_on(&headers, app.sessions.config.trusted_header.as_deref(), app.config.strip_header_domain)
     } else {
         None
     };
@@ -155,6 +186,8 @@ pub async fn run(app: Arc<App>, client: HttpWebSocket, peer: IpAddr, headers: He
         host_events,
         caller: Mutex::new(Caller { ip: ip.to_string(), connection: conn_id, signed_on, ..Caller::default() }),
         identified: tokio::sync::watch::Sender::new(true),
+        login_gen: AtomicU64::new(0),
+        next_gw_id: AtomicU64::new(1),
         states: Mutex::new(GameStates::new()),
         pending: Mutex::new(HashMap::new()),
         queued_bytes: AtomicUsize::new(0),
@@ -218,9 +251,14 @@ pub async fn run(app: Arc<App>, client: HttpWebSocket, peer: IpAddr, headers: He
         });
         // the gateway hosts games: Java hands them over on this connection (a client that never sets capabilities too)
         if app.hosts.enabled {
-            shared.pending.lock().unwrap().insert(id_key(&Value::from(CAPS_ID)), Pending::Ignore);
+            let caps_id = next_gw_id(&shared);
+            shared
+                .pending
+                .lock()
+                .unwrap()
+                .insert(id_key(&Value::from(caps_id.as_str())), PendingEntry { orig_id: None, kind: Pending::Ignore });
             let caps = Request {
-                id: Some(Value::from(CAPS_ID)),
+                id: Some(Value::from(caps_id)),
                 method: "setCapabilities".into(),
                 // with this gateway's own id: Java hosts a game between people only when both come through one gateway
                 params: vec![json!(["gameHost", format!("gameHost:{}", app.hosts.instance)])],
@@ -434,7 +472,7 @@ fn on_java_text(
         let pending = reply.get("id").and_then(|id| shared.pending.lock().unwrap().remove(&id_key(id)));
         return match pending {
             None => send_client(text),
-            Some(pending) => on_reply(app, shared, to_java, send_client, reply, text, pending),
+            Some(entry) => on_reply(app, shared, to_java, send_client, reply, entry),
         };
     }
     // Java's message ids, so the host's callbacks come after them
@@ -500,10 +538,12 @@ fn on_reply(
     to_java: &mpsc::UnboundedSender<Frame>,
     send_client: &impl Fn(String) -> bool,
     mut reply: Value,
-    text: String,
-    pending: Pending,
+    entry: PendingEntry,
 ) -> bool {
-    match pending {
+    if let (Some(orig_id), Some(obj)) = (entry.orig_id, reply.as_object_mut()) {
+        obj.insert("id".into(), orig_id);
+    }
+    match entry.kind {
         Pending::Shadow { method, rust } => {
             let java = Outcome::from_reply(&reply);
             let difference = match (&java, &rust) {
@@ -520,7 +560,7 @@ fn on_reply(
                 warn!("shadow {method}: Rust answered differently at {difference}");
                 app.note_difference(&method, &difference);
             }
-            send_client(text)
+            send_client(reply.to_string())
         }
         Pending::Login { method } => {
             if reply.get("result") == Some(&Value::Bool(true)) {
@@ -531,18 +571,25 @@ fn on_reply(
                     caller.user = if caller.admin { Some("Admin".into()) } else { None };
                     caller.account = app.accounts.load(Ordering::Relaxed) && !caller.admin;
                 }
+                let generation = shared.login_gen.fetch_add(1, Ordering::Relaxed) + 1;
                 if method != "connectAdmin" {
                     shared.identified.send_replace(false);
-                    shared.pending.lock().unwrap().insert(id_key(&Value::from(WHOAMI_ID)), Pending::Whoami);
+                    let whoami_id = next_gw_id(shared);
+                    shared.pending.lock().unwrap().insert(
+                        id_key(&Value::from(whoami_id.as_str())),
+                        PendingEntry { orig_id: None, kind: Pending::Whoami { generation } },
+                    );
                     let whoami = Request {
-                        id: Some(Value::from(WHOAMI_ID)),
+                        id: Some(Value::from(whoami_id)),
                         method: "sessionUserName".into(),
                         params: vec![Value::from("")],
                     };
                     let _ = to_java.send(Frame::text(Bytes::from(whoami.to_text())));
+                } else {
+                    shared.identified.send_replace(true);
                 }
             }
-            send_client(text)
+            send_client(reply.to_string())
         }
         Pending::Capabilities { wanted_diffs } => {
             if let Some(Value::Array(on)) = reply.get_mut("result") {
@@ -564,11 +611,13 @@ fn on_reply(
             send_client(reply.to_string())
         }
         Pending::Ignore => true,
-        Pending::Whoami => {
-            if let Some(Value::String(user)) = reply.get("result") {
-                shared.caller.lock().unwrap().user = Some(user.clone());
+        Pending::Whoami { generation } => {
+            if generation == shared.login_gen.load(Ordering::Relaxed) {
+                if let Some(Value::String(user)) = reply.get("result") {
+                    shared.caller.lock().unwrap().user = Some(user.clone());
+                }
+                shared.identified.send_replace(true);
             }
-            shared.identified.send_replace(true);
             true
         }
     }
@@ -582,7 +631,22 @@ async fn on_client_text<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
     send_client: &S,
     text: String,
 ) -> bool {
-    if text.len() > app.config.max_message_bytes {
+    let too_large = text.len() > app.config.max_message_bytes;
+    {
+        let mut limit = shared.limit.lock().unwrap();
+        if !limit.try_acquire() {
+            limit.strikes += 1;
+            Metrics::add(&app.metrics.rate_limited, 1);
+            let error = json!({"code": -32003, "message": "Too many requests, slow down"});
+            let id = (!too_large).then(|| Request::parse(&text).and_then(|r| r.id)).flatten();
+            send_client(match id {
+                Some(id) => json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string(),
+                None => json!({"jsonrpc": "2.0", "error": error}).to_string(),
+            });
+            return limit.strikes <= MAX_RATE_LIMIT_STRIKES;
+        }
+    }
+    if too_large {
         if app.config.java_url.is_some() {
             // Java answers it (too large); pass it on so the error is the same
             let _ = to_java.send(Frame::text(Bytes::from(text)));
@@ -604,19 +668,6 @@ async fn on_client_text<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
         }
         return true;
     };
-    {
-        let mut limit = shared.limit.lock().unwrap();
-        if !limit.try_acquire() {
-            limit.strikes += 1;
-            Metrics::add(&app.metrics.rate_limited, 1);
-            let error = json!({"code": -32003, "message": "Too many requests, slow down"});
-            send_client(match &request.id {
-                Some(id) => json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string(),
-                None => json!({"jsonrpc": "2.0", "error": error}).to_string(),
-            });
-            return limit.strikes <= MAX_RATE_LIMIT_STRIKES;
-        }
-    }
     handle_request(app, shared, bucket, to_java, send_client, text, request).await;
     true
 }
@@ -630,10 +681,68 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
     text: String,
     request: Request,
 ) {
+    // internal gateway callbacks are never callable by external clients, even when XMAGE_RUST_HOST=false
+    if matches!(request.method.as_str(), "hostGameEnded" | "hostGameTurn" | "hostGameAssisted") {
+        if let Some(id) = &request.id {
+            send_client(
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}})
+                    .to_string(),
+            );
+        }
+        return;
+    }
+
+    let standalone = app.config.java_url.is_none();
+    if !standalone {
+        if let Some(id) = &request.id {
+            if is_reserved_client_id(id) || shared.pending.lock().unwrap().contains_key(&id_key(id)) {
+                send_client(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32600, "message": "Invalid or duplicate request id"},
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+        }
+    }
+
     let info = playmat_protocol::method(&request.method);
     let gateway_diffs = app.config.state_diffs;
 
-    let standalone = app.config.java_url.is_none();
+    // the games the Rust host plays take their calls here
+    if app.hosts.enabled {
+        if let Some(reply) = hosted_call(app, shared, send_client, &request).await {
+            let Some(id) = request.id.clone() else { return };
+            match reply {
+                HostReply::Now(result) => {
+                    send_client(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string());
+                }
+                HostReply::Error(code, message) => {
+                    send_client(Outcome::error(code, &message).reply(&id));
+                }
+                HostReply::Later(answer) => {
+                    // the host answers at its next look at the player's calls (advice can think for seconds)
+                    let send_client = send_client.clone();
+                    tokio::spawn(async move {
+                        let reply = match tokio::time::timeout(std::time::Duration::from_secs(30), answer).await {
+                            Ok(Ok(Ok(result))) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                            Ok(Ok(Err(why))) => {
+                                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": why}})
+                            }
+                            _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602,
+                                "message": "Ask when the game waits for you to act."}}),
+                        };
+                        send_client(reply.to_string());
+                    });
+                }
+            }
+            return;
+        }
+    }
+
     let route = if standalone {
         Route::Rust
     } else {
@@ -644,49 +753,21 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
         }
     };
 
-    // calls the gateway takes part in when proxying to Java
-    if route != Route::Rust {
-        if let Some(id) = &request.id {
-            if info.map(|m| m.access == Access::Establish).unwrap_or(false) {
-                shared.pending.lock().unwrap().insert(id_key(id), Pending::Login { method: request.method.clone() });
-            }
-        }
-    }
-    // the games the Rust host plays take their calls here
-    if app.hosts.enabled {
-        if request.method == "hostGameEnded" && !standalone {
-            // the gateway's call to Java, never a client's
-            if let Some(id) = &request.id {
-                send_client(
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}})
-                        .to_string(),
-                );
-            }
-            return;
-        }
-        if let Some(reply) = hosted_call(app, shared, send_client, &request) {
-            let Some(id) = request.id.clone() else { return };
-            match reply {
-                HostReply::Now(result) => {
-                    send_client(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string());
-                }
-                HostReply::Later(answer) => {
-                    // the host answers at its next look at the player's calls (advice can think for seconds)
-                    let send_client = send_client.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let reply = match answer.recv_timeout(std::time::Duration::from_secs(30)) {
-                            Ok(Ok(result)) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-                            Ok(Err(why)) => {
-                                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": why}})
-                            }
-                            Err(_) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602,
-                                "message": "Ask when the game waits for you to act."}}),
-                        };
-                        send_client(reply.to_string());
-                    });
-                }
-            }
-            return;
+    // calls the gateway takes part in when proxying to Java: rewrite their upstream id to a unique `gw:<n>` so
+    // an earlier client request with the same id cannot spoof a login reply
+    let mut request = request;
+    let mut text = text;
+    let mut login_tracked = false;
+    if route != Route::Rust && info.map(|m| m.access == Access::Establish).unwrap_or(false) {
+        if let Some(orig_id) = request.id.clone() {
+            let gw_id = next_gw_id(shared);
+            shared.pending.lock().unwrap().insert(
+                id_key(&Value::from(gw_id.as_str())),
+                PendingEntry { orig_id: Some(orig_id), kind: Pending::Login { method: request.method.clone() } },
+            );
+            request.id = Some(Value::from(gw_id));
+            text = request.to_text();
+            login_tracked = true;
         }
     }
     match request.method.as_str() {
@@ -719,13 +800,21 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
                 rest.push(Value::from("gameHost"));
                 rest.push(Value::from(format!("gameHost:{}", app.hosts.instance)));
             }
-            match &request.id {
-                Some(id) => {
-                    shared.pending.lock().unwrap().insert(id_key(id), Pending::Capabilities { wanted_diffs });
+            let forwarded_id = match &request.id {
+                Some(orig_id) => {
+                    let gw_id = next_gw_id(shared);
+                    shared.pending.lock().unwrap().insert(
+                        id_key(&Value::from(gw_id.as_str())),
+                        PendingEntry { orig_id: Some(orig_id.clone()), kind: Pending::Capabilities { wanted_diffs } },
+                    );
+                    Some(Value::from(gw_id))
                 }
-                None => shared.states.lock().unwrap().set_enabled(wanted_diffs),
-            }
-            let forwarded = Request { params: vec![Value::Array(rest)], ..request };
+                None => {
+                    shared.states.lock().unwrap().set_enabled(wanted_diffs);
+                    None
+                }
+            };
+            let forwarded = Request { id: forwarded_id, params: vec![Value::Array(rest)], ..request };
             Metrics::add(&app.metrics.requests_java, 1);
             let _ = to_java.send(Frame::text(Bytes::from(forwarded.to_text())));
             return;
@@ -752,10 +841,18 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
                 Metrics::add(&app.metrics.state_resyncs, 1);
                 send_client(state);
             }
-            if let Some(id) = &request.id {
-                shared.pending.lock().unwrap().insert(id_key(id), Pending::Resync { had_state });
-            }
-            let forwarded = Request { method: "gameResync".into(), ..request };
+            let forwarded_id = match &request.id {
+                Some(orig_id) => {
+                    let gw_id = next_gw_id(shared);
+                    shared.pending.lock().unwrap().insert(
+                        id_key(&Value::from(gw_id.as_str())),
+                        PendingEntry { orig_id: Some(orig_id.clone()), kind: Pending::Resync { had_state } },
+                    );
+                    Some(Value::from(gw_id))
+                }
+                None => None,
+            };
+            let forwarded = Request { id: forwarded_id, method: "gameResync".into(), ..request };
             Metrics::add(&app.metrics.requests_java, 1);
             let _ = to_java.send(Frame::text(Bytes::from(forwarded.to_text())));
             return;
@@ -766,6 +863,8 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
             }
         }
         "disconnectSession" | "playerLogout" if route != Route::Rust => {
+            shared.login_gen.fetch_add(1, Ordering::Relaxed);
+            shared.identified.send_replace(true);
             let caller = {
                 let mut current = shared.caller.lock().unwrap();
                 let (ip, connection, signed_on) = (current.ip.clone(), current.connection, current.signed_on.clone());
@@ -783,21 +882,58 @@ async fn handle_request<S: Fn(String) -> bool + Clone + Send + Sync + 'static>(
         let _ = to_java.send(Frame::text(Bytes::from(text)));
     } else if app.handlers.slow(&request.method) {
         let (app, shared, to_java, send_client) = (app.clone(), shared.clone(), to_java.clone(), send_client.clone());
-        tokio::spawn(async move { answer(&app, &shared, route, &to_java, &send_client, text, request).await });
+        tokio::spawn(async move {
+            answer(&app, &shared, route, &to_java, &send_client, text, request, login_tracked).await
+        });
     } else {
-        answer(app, shared, route, to_java, send_client, text, request).await;
+        answer(app, shared, route, to_java, send_client, text, request, login_tracked).await;
     }
 }
 
-/// A hosted game call's reply: now, or the host's answer to come (or why not)
+/// A hosted game call's reply: now, an error, or the host's answer to come (or why not)
 enum HostReply {
     Now(Value),
-    Later(std::sync::mpsc::Receiver<Result<Value, String>>),
+    Error(i64, String),
+    Later(tokio::sync::oneshot::Receiver<Result<Value, String>>),
+}
+
+async fn recv_mpsc_async<T>(rx: std::sync::mpsc::Receiver<T>) -> Option<T> {
+    loop {
+        match rx.try_recv() {
+            Ok(val) => return Some(val),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+        }
+    }
+}
+
+fn can_spectate_or_inspect(app: &App, hosted: &crate::host::Hosted, game_id: &str, caller: &Caller) -> bool {
+    let Some(user) = caller.user.as_deref() else {
+        return false;
+    };
+    if caller.admin || hosted.seat_of(Some(user)).is_some() {
+        return true;
+    }
+    match app.lobby.as_ref().and_then(|l| l.table_for_game(game_id)) {
+        Some(t) => {
+            let is_privileged = t.owner.eq_ignore_ascii_case(user)
+                || t.seats.iter().any(|s| s.player_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(user)))
+                || t.watchers.iter().any(|w| w.eq_ignore_ascii_case(user));
+            is_privileged
+                || (hosted.spectators_allowed()
+                    && !hosted.password_protected()
+                    && t.options.get("spectatorsAllowed").and_then(Value::as_bool).unwrap_or(true)
+                    && t.password.is_empty())
+        }
+        None => hosted.spectators_allowed() && !hosted.password_protected(),
+    }
 }
 
 /// A call about a game the Rust host plays: passed to the host as its user's seat's, and its reply. None: not such a
 /// call.
-fn hosted_call(
+async fn hosted_call(
     app: &App,
     shared: &Shared,
     send_client: &impl Fn(String) -> bool,
@@ -809,14 +945,26 @@ fn hosted_call(
     if matches!(method, "chatJoin" | "chatLeave" | "chatSendMessage") {
         let chat = request.params.first().and_then(Value::as_str)?;
         let game_id = app.hosts.game_of_chat(chat)?;
+        let caller = identified_caller(shared).await;
+        let Some(user) = caller.user.as_deref() else {
+            return Some(Now(Value::Bool(false)));
+        };
         if method == "chatSendMessage" {
-            // the player's line, back to them as Java's chat sends it (MageServerImpl.chatSendMessage)
-            let user = shared.caller.lock().unwrap().user.clone();
+            let Some(hosted) = app.hosts.get(&game_id) else {
+                return Some(Now(Value::Bool(false)));
+            };
+            if !hosted.is_participant(user) {
+                return Some(Now(Value::Bool(false)));
+            }
+            if app.config.java_url.is_none() && app.sessions.is_muted(user) {
+                return Some(Now(Value::Bool(false)));
+            }
             let message = request.params.get(2).and_then(Value::as_str).unwrap_or("");
-            if let (Some(user), Some(hosted)) = (user, app.hosts.get(&game_id)) {
-                if !message.trim().is_empty() {
-                    hosted.say(crate::host::talk(chat, &user, message));
-                }
+            if message.chars().count() > MAX_CHAT_MESSAGE_CHARS {
+                return Some(Now(Value::Bool(false)));
+            }
+            if !message.trim().is_empty() {
+                hosted.say(crate::host::talk(chat, user, message));
             }
         }
         return Some(Now(Value::Bool(true)));
@@ -824,26 +972,60 @@ fn hosted_call(
     let at = crate::host::game_param(method)?;
     let game_id = request.params.get(at).and_then(Value::as_str)?;
     let hosted = app.hosts.get(game_id)?;
-    let connection = shared.caller.lock().unwrap().connection;
+    let caller = identified_caller(shared).await;
+    let connection = caller.connection;
     match method {
         // a spectator: the game is the host's, so Java has no game to watch (`GameManager.watchGame`)
         "gameWatchStart" => {
-            let Some(user) = shared.caller.lock().unwrap().user.clone() else { return Some(Now(Value::Bool(false))) };
+            let Some(user) = caller.user.as_deref() else { return Some(Now(Value::Bool(false))) };
+            if !can_spectate_or_inspect(app, &hosted, game_id, &caller) {
+                return Some(Now(Value::Bool(false)));
+            }
             let subscriber = crate::host::Subscriber { connection, events: shared.host_events.clone() };
-            return Some(Now(Value::Bool(hosted.watch(game_id, subscriber, user))));
+            return Some(Now(Value::Bool(hosted.watch(game_id, subscriber, user.to_string()))));
         }
         "gameWatchStop" => {
             hosted.unwatch(connection);
             shared.states.lock().unwrap().forget(game_id);
             return Some(Now(Value::Bool(true)));
         }
-        "gameWatchers" => return Some(Now(json!(hosted.watcher_names()))),
-        "chatFindByGame" => return Some(Now(Value::from(hosted.chat_id.clone()))),
+        "gameWatchers" => {
+            if caller.user.is_none() {
+                return Some(HostReply::Error(
+                    playmat_protocol::jsonrpc::NOT_AUTHORIZED,
+                    "Not connected. Log in first".into(),
+                ));
+            }
+            if !can_spectate_or_inspect(app, &hosted, game_id, &caller) {
+                return Some(HostReply::Error(
+                    playmat_protocol::jsonrpc::NOT_AUTHORIZED,
+                    "Not allowed to view this game".into(),
+                ));
+            }
+            return Some(Now(json!(hosted.watcher_names())));
+        }
+        "chatFindByGame" => {
+            if caller.user.is_none() {
+                return Some(HostReply::Error(
+                    playmat_protocol::jsonrpc::NOT_AUTHORIZED,
+                    "Not connected. Log in first".into(),
+                ));
+            }
+            if !can_spectate_or_inspect(app, &hosted, game_id, &caller) {
+                return Some(HostReply::Error(
+                    playmat_protocol::jsonrpc::NOT_AUTHORIZED,
+                    "Not allowed to view this game".into(),
+                ));
+            }
+            return Some(Now(Value::from(hosted.chat_id.clone())));
+        }
         _ => {}
     }
-    // the rest are a player's: their seat's, by their user name
-    let user = shared.caller.lock().unwrap().user.clone();
-    let Some(seat) = hosted.seat_of(user.as_deref()) else {
+    // the rest are a player's: require an authenticated user matched to a human seat
+    let Some(user) = caller.user.as_deref() else {
+        return Some(Now(Value::Bool(false)));
+    };
+    let Some(seat) = hosted.seat_of(Some(user)) else {
         // not a player of the game: nothing of theirs to send it
         return Some(Now(Value::Bool(false)));
     };
@@ -853,22 +1035,24 @@ fn hosted_call(
             hosted.subscribe(seat, crate::host::Subscriber { connection, events: shared.host_events.clone() });
         }
         "gameAdvise" => {
+            let Some(guard) = hosted.try_begin_assist() else {
+                return Some(HostReply::Error(-32003, "Another advice or practice request is already running.".into()));
+            };
             let skill = request.params.get(2).and_then(Value::as_u64).unwrap_or(6) as u32;
             let (tx, rx) = std::sync::mpsc::channel();
-            let (out, answer) = std::sync::mpsc::channel();
+            let (out, answer) = tokio::sync::oneshot::channel();
             hosted.call(seat, playmat_host::Call::Advise(skill.clamp(1, 10), tx));
             // a Career game's hint (its advice says how many are left) is counted by Java at once
-            let tell = (
-                tokio::runtime::Handle::current(),
-                app.config.java_url.clone(),
-                game_id.to_string(),
-                hosted.token().to_string(),
-            );
-            std::thread::spawn(move || {
-                if let Ok(advice) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            let java_url = app.config.java_url.clone();
+            let game_id_owned = game_id.to_string();
+            let token = hosted.token().to_string();
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Ok(Some(advice)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), recv_mpsc_async(rx)).await
+                {
                     if advice.get("hintsLeft").is_some() {
-                        let (handle, java_url, game_id, token) = tell;
-                        handle.spawn(crate::host::assisted(java_url, game_id, token, "hint"));
+                        tokio::spawn(crate::host::assisted(java_url, game_id_owned, token, "hint"));
                     }
                     let _ = out.send(Ok(advice));
                 }
@@ -876,21 +1060,32 @@ fn hosted_call(
             return Some(HostReply::Later(answer));
         }
         "gamePractice" => {
+            let Some(guard) = hosted.try_begin_assist() else {
+                return Some(HostReply::Error(-32003, "Another advice or practice request is already running.".into()));
+            };
             let p = |i: usize| request.params.get(i).cloned().unwrap_or(Value::Null);
             let tool = p(2).as_str().unwrap_or("").to_string();
             let card = p(3).as_str().map(str::to_string);
             let amount = p(4).as_i64().unwrap_or(1) as i32;
             let (tx, rx) = std::sync::mpsc::channel();
-            let (out, answer) = std::sync::mpsc::channel();
+            let (out, answer) = tokio::sync::oneshot::channel();
             hosted.call(seat, playmat_host::Call::Practice(tool, card, amount, Some(tx)));
-            std::thread::spawn(move || {
-                if let Ok(problem) = rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Ok(Some(problem)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), recv_mpsc_async(rx)).await
+                {
                     let _ = out.send(if problem.is_empty() { Ok(Value::Bool(true)) } else { Err(problem) });
                 }
             });
             return Some(HostReply::Later(answer));
         }
         "aiEvalReply" => {
+            if let Some(owner) = hosted.local_ai_owner() {
+                if !user.eq_ignore_ascii_case(owner) {
+                    return Some(Now(Value::Bool(false)));
+                }
+            }
             let request_id = request.params.get(1).and_then(Value::as_u64).unwrap_or(0);
             let outputs = request.params.get(2).unwrap_or(&Value::Null);
             let error = request.params.get(3).and_then(Value::as_str);
@@ -911,6 +1106,7 @@ fn hosted_call(
 }
 
 /// a call routed `rust` or `shadow`
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     app: &App,
     shared: &Shared,
@@ -919,6 +1115,7 @@ async fn answer(
     send_client: &impl Fn(String) -> bool,
     text: String,
     request: Request,
+    login_tracked: bool,
 ) {
     match route {
         Route::Java => {
@@ -943,6 +1140,25 @@ async fn answer(
                     }
                 }
             }
+            if app.config.java_url.is_none() && request.method == "roomLeaveTableOrTournament" {
+                let table_id = request.params.get(2).and_then(Value::as_str).unwrap_or("");
+                if !table_id.is_empty() {
+                    if let Some(table) = app.lobby.as_ref().and_then(|l| l.table_by_id(table_id)) {
+                        if let Some(game_id) = table.game_id.as_deref() {
+                            if let Some(hosted) = app.hosts.get(game_id) {
+                                if let Some(seat) = hosted.seat_of(caller.user.as_deref()) {
+                                    hosted.call(seat, playmat_host::Call::Quit);
+                                    Metrics::add(&app.metrics.requests_rust, 1);
+                                    if let Some(id) = &request.id {
+                                        send_client(Outcome::Result(Value::Bool(true)).reply(id));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let outcome = app.handlers.call(&caller, &request).await;
             if outcome == Outcome::Declined {
                 if app.config.java_url.is_some() {
@@ -955,11 +1171,15 @@ async fn answer(
                 return;
             }
             // When login succeeded in Rust, synchronize connection Caller & reset state diff cache
+            let mut logged_in_user: Option<String> = None;
             if matches!(request.method.as_str(), "connectUser" | "connectAdmin")
                 && outcome == Outcome::Result(Value::Bool(true))
             {
                 if let Some((user, admin, account, sid)) = app.sessions.caller_for_connection(caller.connection) {
                     shared.states.lock().unwrap().new_session();
+                    if request.method == "connectUser" {
+                        logged_in_user = user.clone();
+                    }
                     let mut c = shared.caller.lock().unwrap();
                     c.user = user;
                     c.admin = admin;
@@ -982,6 +1202,27 @@ async fn answer(
             if let Some(id) = &request.id {
                 send_client(outcome.reply(id));
             }
+            if app.config.java_url.is_none() {
+                if let (Some(user), Some(lobby)) = (logged_in_user.as_deref(), app.lobby.as_ref()) {
+                    for (table_id, game_id, player_id, table_name) in lobby.active_games_for_user(user) {
+                        if app.hosts.get(&game_id).is_some() {
+                            app.sessions.push_to_connection(
+                                caller.connection,
+                                json!({
+                                    "method": "START_GAME",
+                                    "objectId": game_id,
+                                    "data": {
+                                        "gameId": game_id,
+                                        "playerId": player_id,
+                                        "currentTableId": table_id,
+                                        "gameType": table_name,
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
         }
         Route::Shadow => {
             let caller = identified_caller(shared).await;
@@ -998,14 +1239,22 @@ async fn answer(
                 return;
             }
             Metrics::add(&app.metrics.requests_shadow, 1);
-            if let Some(id) = &request.id {
-                shared
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .insert(id_key(id), Pending::Shadow { method: request.method.clone(), rust });
-            }
-            let _ = to_java.send(Frame::text(Bytes::from(text)));
+            let out_text = if login_tracked {
+                text
+            } else if let Some(orig_id) = &request.id {
+                let gw_id = next_gw_id(shared);
+                shared.pending.lock().unwrap().insert(
+                    id_key(&Value::from(gw_id.as_str())),
+                    PendingEntry {
+                        orig_id: Some(orig_id.clone()),
+                        kind: Pending::Shadow { method: request.method.clone(), rust },
+                    },
+                );
+                Request { id: Some(Value::from(gw_id)), ..request }.to_text()
+            } else {
+                text
+            };
+            let _ = to_java.send(Frame::text(Bytes::from(out_text)));
         }
     }
 }
@@ -1042,4 +1291,375 @@ pub fn log_start(app: &App) {
         app.config.routes.describe(),
         app.config.shadow_users.as_ref().map(|u| u.join(", ")).unwrap_or_else(|| "everyone".into())
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::host::Hosts;
+    use playmat_platform::event::EventManager;
+    use playmat_platform::lobby::LobbyManager;
+    use playmat_platform::session::{ServerConfig, SessionManager};
+    use playmat_platform::Platform;
+    use playmat_protocol::routes::RouteTable;
+    use std::sync::atomic::AtomicBool;
+
+    async fn make_app(java_url: Option<&str>, rust_host: bool) -> Arc<App> {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let events = EventManager::new();
+        let lobby = LobbyManager::in_memory(sessions.clone(), events.clone()).await.unwrap();
+        let platform =
+            Platform::with_services(None, None, None, events, Some(sessions.clone()), Some(lobby.clone()), None, None);
+        Arc::new(App {
+            config: Config {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                java_url: java_url.map(|u| u.parse().unwrap()),
+                trusted_proxies: vec![],
+                state_diffs: false,
+                max_outgoing_bytes: 1024 * 1024,
+                max_message_bytes: 1024 * 1024,
+                routes: RouteTable::default(),
+                shadow_users: None,
+                rust_host,
+                allowed_origins: vec![],
+                strip_header_domain: false,
+            },
+            metrics: Metrics::default(),
+            handlers: platform,
+            sessions,
+            lobby: Some(lobby),
+            accounts: AtomicBool::new(false),
+            hosts: Arc::new(Hosts::new(rust_host)),
+            totals: None,
+        })
+    }
+
+    fn make_shared(user: Option<&str>, connection: u64) -> Arc<Shared> {
+        let (host_events, _host_rx) = mpsc::unbounded_channel();
+        Arc::new(Shared {
+            caller: Mutex::new(Caller {
+                ip: "127.0.0.1".into(),
+                connection,
+                user: user.map(str::to_string),
+                ..Caller::default()
+            }),
+            identified: tokio::sync::watch::Sender::new(true),
+            login_gen: AtomicU64::new(0),
+            next_gw_id: AtomicU64::new(1),
+            states: Mutex::new(GameStates::new()),
+            pending: Mutex::new(HashMap::new()),
+            queued_bytes: AtomicUsize::new(0),
+            limit: Mutex::new(RateLimit::new()),
+            host_events,
+        })
+    }
+
+    #[tokio::test]
+    async fn internal_host_callbacks_are_blocked_even_when_rust_host_is_disabled() {
+        let app = make_app(Some("ws://127.0.0.1:9999/ws"), false).await;
+        let shared = make_shared(Some("Alice"), 1);
+        let (to_java, mut java_rx) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let send_client = {
+            let sent = sent.clone();
+            move |s: String| {
+                sent.lock().unwrap().push(serde_json::from_str(&s).unwrap());
+                true
+            }
+        };
+
+        for method in ["hostGameEnded", "hostGameTurn", "hostGameAssisted"] {
+            let req = Request { id: Some(json!(1)), method: method.into(), params: vec![json!("g1")] };
+            let text = req.to_text();
+            handle_request(&app, &shared, 0, &to_java, &send_client, text, req).await;
+        }
+        assert!(java_rx.try_recv().is_err(), "internal callbacks must never be forwarded");
+        let replies = sent.lock().unwrap();
+        assert_eq!(replies.len(), 3);
+        for r in replies.iter() {
+            assert_eq!(r["error"]["code"], -32601);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_prevents_jsonrpc_id_collisions_with_pending_login_and_gw_prefix() {
+        let app = make_app(Some("ws://127.0.0.1:9999/ws"), false).await;
+        let shared = make_shared(None, 1);
+        let (to_java, mut java_rx) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let send_client = {
+            let sent = sent.clone();
+            move |s: String| {
+                sent.lock().unwrap().push(serde_json::from_str(&s).unwrap());
+                true
+            }
+        };
+
+        // Reserved "gw:" prefix is rejected
+        let bad = Request { id: Some(json!("gw:whoami")), method: "serverInfo".into(), params: vec![] };
+        handle_request(&app, &shared, 0, &to_java, &send_client, bad.to_text(), bad).await;
+        assert!(java_rx.try_recv().is_err());
+        assert_eq!(sent.lock().unwrap().pop().unwrap()["error"]["code"], -32600);
+
+        // Login request with client id=1 is rewritten to a unique gw:<n> upstream id
+        let login = Request {
+            id: Some(json!(1)),
+            method: "connectUser".into(),
+            params: vec![json!("Alice"), json!(""), json!("s1")],
+        };
+        handle_request(&app, &shared, 0, &to_java, &send_client, login.to_text(), login).await;
+        let forwarded: Value = serde_json::from_str(java_rx.try_recv().unwrap().as_str()).unwrap();
+        let upstream_id = forwarded["id"].as_str().unwrap().to_string();
+        assert!(upstream_id.starts_with("gw:"));
+
+        // A spoofed/earlier reply carrying raw client id=1 does NOT trigger Pending::Login
+        assert!(on_java_text(
+            &app,
+            &shared,
+            &to_java,
+            &send_client,
+            json!({"jsonrpc": "2.0", "id": 1, "result": true}).to_string()
+        ));
+        assert!(*shared.identified.borrow(), "raw id=1 reply must not start login identification");
+        assert_eq!(shared.pending.lock().unwrap().len(), 1);
+
+        // Real reply carrying upstream gw:<n> matches Pending::Login and restores client id=1
+        assert!(on_java_text(
+            &app,
+            &shared,
+            &to_java,
+            &send_client,
+            json!({"jsonrpc": "2.0", "id": upstream_id, "result": true}).to_string()
+        ));
+        assert!(!*shared.identified.borrow(), "real login reply should wait for sessionUserName");
+        let last = sent.lock().unwrap().pop().unwrap();
+        assert_eq!(last["id"], 1);
+        assert_eq!(last["result"], true);
+    }
+
+    #[tokio::test]
+    async fn hosted_calls_require_auth_participant_spectators_allowed_and_chat_limits() {
+        let app = make_app(None, true).await;
+        let seats = vec![
+            crate::host::SeatInfo { player_id: "p1".into(), name: "Alice".into(), human: true },
+            crate::host::SeatInfo { player_id: "p2".into(), name: "Bot".into(), human: false },
+        ];
+        let (_hosted, calls_rx) = crate::host::insert_test_hosted(&app.hosts, "g1", "c1", seats, false, false);
+        let noop = |_: String| true;
+
+        // Unauthenticated caller cannot forfeit solo hosted game or fetch chat/watchers
+        let anon = make_shared(None, 10);
+        let quit = Request { id: Some(json!(1)), method: "matchQuit".into(), params: vec![json!("g1")] };
+        assert!(matches!(hosted_call(&app, &anon, &noop, &quit).await, Some(HostReply::Now(Value::Bool(false)))));
+        assert!(calls_rx.try_recv().is_err(), "unauthenticated caller must not reach host");
+
+        let chat_find = Request { id: Some(json!(2)), method: "chatFindByGame".into(), params: vec![json!("g1")] };
+        assert!(matches!(hosted_call(&app, &anon, &noop, &chat_find).await, Some(HostReply::Error(-32001, _))));
+
+        let watchers = Request { id: Some(json!(3)), method: "gameWatchers".into(), params: vec![json!("g1")] };
+        assert!(matches!(hosted_call(&app, &anon, &noop, &watchers).await, Some(HostReply::Error(-32001, _))));
+
+        // spectatorsAllowed=false blocks gameWatchStart
+        let eve = make_shared(Some("Eve"), 11);
+        let watch = Request { id: Some(json!(4)), method: "gameWatchStart".into(), params: vec![json!("g1")] };
+        assert!(matches!(hosted_call(&app, &eve, &noop, &watch).await, Some(HostReply::Now(Value::Bool(false)))));
+
+        // Non-participant cannot send chat messages to the game
+        let eve_chat = Request {
+            id: Some(json!(5)),
+            method: "chatSendMessage".into(),
+            params: vec![json!("c1"), json!("Eve"), json!("hi")],
+        };
+        assert!(matches!(hosted_call(&app, &eve, &noop, &eve_chat).await, Some(HostReply::Now(Value::Bool(false)))));
+
+        // Seated player chat rejects >500 char message, accepts valid message
+        let alice = make_shared(Some("Alice"), 12);
+        let too_long = "x".repeat(MAX_CHAT_MESSAGE_CHARS + 1);
+        let long_chat = Request {
+            id: Some(json!(6)),
+            method: "chatSendMessage".into(),
+            params: vec![json!("c1"), json!("Alice"), json!(too_long)],
+        };
+        assert!(matches!(hosted_call(&app, &alice, &noop, &long_chat).await, Some(HostReply::Now(Value::Bool(false)))));
+        let ok_chat = Request {
+            id: Some(json!(7)),
+            method: "chatSendMessage".into(),
+            params: vec![json!("c1"), json!("Alice"), json!("glhf")],
+        };
+        assert!(matches!(hosted_call(&app, &alice, &noop, &ok_chat).await, Some(HostReply::Now(Value::Bool(true)))));
+
+        // Muted player cannot send chat messages in standalone mode
+        app.sessions.set_muted("Alice", 60).await;
+        assert!(matches!(hosted_call(&app, &alice, &noop, &ok_chat).await, Some(HostReply::Now(Value::Bool(false)))));
+
+        // Authenticated caller can look up chatFindByGame and gameWatchers
+        assert!(
+            matches!(hosted_call(&app, &alice, &noop, &chat_find).await, Some(HostReply::Now(Value::String(c))) if c == "c1")
+        );
+        assert!(matches!(hosted_call(&app, &alice, &noop, &watchers).await, Some(HostReply::Now(Value::Array(_)))));
+
+        // Passworded table blocks direct gameWatchStart for unprivileged users even when spectatorsAllowed=true
+        let lobby = app.lobby.as_ref().unwrap();
+        let (alice_tx, mut alice_rx) = mpsc::unbounded_channel();
+        app.sessions.register_connection(12, "127.0.0.1", alice_tx);
+        let alice_caller =
+            Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 12, ..Caller::default() };
+        app.sessions
+            .call(
+                &alice_caller,
+                &Request {
+                    id: Some(json!(10)),
+                    method: "connectUser".into(),
+                    params: vec![json!("Alice"), json!(""), json!("s12")],
+                },
+            )
+            .await;
+        let Outcome::Result(tv) = lobby
+            .call(
+                &alice_caller,
+                &Request {
+                    id: Some(json!(11)),
+                    method: "roomCreateTable".into(),
+                    params: vec![
+                        json!("s12"),
+                        json!(playmat_platform::lobby::MAIN_ROOM_ID),
+                        json!({"name": "PW Watch", "password": "secret", "spectatorsAllowed": true}),
+                    ],
+                },
+            )
+            .await
+        else {
+            panic!("expected table view");
+        };
+        let tid = tv["tableId"].as_str().unwrap().to_string();
+        for (name, pt) in [("Alice", "HUMAN"), ("Bot", "COMPUTER_MAD")] {
+            lobby
+                .call(
+                    &alice_caller,
+                    &Request {
+                        id: Some(json!(12)),
+                        method: "roomJoinTable".into(),
+                        params: vec![
+                            json!("s12"),
+                            json!(playmat_platform::lobby::MAIN_ROOM_ID),
+                            json!(tid),
+                            json!(name),
+                            json!(pt),
+                            json!(6),
+                            json!({}),
+                        ],
+                    },
+                )
+                .await;
+        }
+        lobby
+            .call(
+                &alice_caller,
+                &Request {
+                    id: Some(json!(13)),
+                    method: "matchStart".into(),
+                    params: vec![json!("s12"), json!(playmat_platform::lobby::MAIN_ROOM_ID), json!(tid)],
+                },
+            )
+            .await;
+        let playmat_platform::session::PushEvent::Event(host_evt) = alice_rx.try_recv().unwrap() else {
+            panic!("expected HOST_GAME");
+        };
+        let pw_gid = host_evt["objectId"].as_str().unwrap().to_string();
+        let pw_seats = vec![
+            crate::host::SeatInfo { player_id: "p1".into(), name: "Alice".into(), human: true },
+            crate::host::SeatInfo { player_id: "p2".into(), name: "Bot".into(), human: false },
+        ];
+        let (_pw_hosted, _pw_rx) = crate::host::insert_test_hosted(&app.hosts, &pw_gid, "c-pw", pw_seats, false, true);
+        let pw_watch = Request { id: Some(json!(14)), method: "gameWatchStart".into(), params: vec![json!(pw_gid)] };
+        assert!(matches!(hosted_call(&app, &eve, &noop, &pw_watch).await, Some(HostReply::Now(Value::Bool(false)))));
+        assert!(matches!(hosted_call(&app, &alice, &noop, &pw_watch).await, Some(HostReply::Now(Value::Bool(true)))));
+    }
+
+    #[tokio::test]
+    async fn password_protected_without_table_and_local_ai_owner_and_assist_concurrency() {
+        let app = make_app(None, true).await;
+        let seats = vec![
+            crate::host::SeatInfo { player_id: "p1".into(), name: "Alice".into(), human: true },
+            crate::host::SeatInfo { player_id: "p2".into(), name: "Bob".into(), human: true },
+        ];
+        let (hosted, _rx) = crate::host::insert_test_hosted_full(
+            &app.hosts,
+            "g-priv",
+            "c-priv",
+            seats,
+            false,
+            true,
+            true,
+            Some("Alice".into()),
+        );
+        let noop = |_: String| true;
+        let eve = make_shared(Some("Eve"), 20);
+        let alice = make_shared(Some("Alice"), 21);
+        let bob = make_shared(Some("Bob"), 22);
+
+        // No lobby table present: password_protected=true denies unprivileged Eve on watch/watchers/chatFind
+        let watch = Request { id: Some(json!(1)), method: "gameWatchStart".into(), params: vec![json!("g-priv")] };
+        let watchers = Request { id: Some(json!(2)), method: "gameWatchers".into(), params: vec![json!("g-priv")] };
+        let chat_find = Request { id: Some(json!(3)), method: "chatFindByGame".into(), params: vec![json!("g-priv")] };
+        assert!(matches!(hosted_call(&app, &eve, &noop, &watch).await, Some(HostReply::Now(Value::Bool(false)))));
+        assert!(matches!(hosted_call(&app, &eve, &noop, &watchers).await, Some(HostReply::Error(-32001, _))));
+        assert!(matches!(hosted_call(&app, &eve, &noop, &chat_find).await, Some(HostReply::Error(-32001, _))));
+        assert!(matches!(hosted_call(&app, &alice, &noop, &watchers).await, Some(HostReply::Now(Value::Array(_)))));
+        assert!(matches!(hosted_call(&app, &alice, &noop, &chat_find).await, Some(HostReply::Now(Value::String(_)))));
+
+        // local_ai_owner restricts aiEvalReply to Alice (Bob is seated but not owner)
+        let eval_req = Request {
+            id: Some(json!(4)),
+            method: "aiEvalReply".into(),
+            params: vec![json!("g-priv"), json!(1), json!({})],
+        };
+        assert!(matches!(hosted_call(&app, &bob, &noop, &eval_req).await, Some(HostReply::Now(Value::Bool(false)))));
+
+        // Concurrent gameAdvise / gamePractice rejected while an assist slot is held
+        let _guard = hosted.try_begin_assist().unwrap();
+        let advise = Request { id: Some(json!(5)), method: "gameAdvise".into(), params: vec![json!("g-priv")] };
+        assert!(matches!(hosted_call(&app, &alice, &noop, &advise).await, Some(HostReply::Error(-32003, _))));
+        let practice = Request {
+            id: Some(json!(6)),
+            method: "gamePractice".into(),
+            params: vec![json!("g-priv"), json!(""), json!("draw")],
+        };
+        assert!(matches!(hosted_call(&app, &alice, &noop, &practice).await, Some(HostReply::Error(-32003, _))));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_runs_before_parse_and_header_helpers() {
+        let app = make_app(Some("ws://127.0.0.1:9999/ws"), false).await;
+        let shared = make_shared(None, 30);
+        {
+            let mut limit = shared.limit.lock().unwrap();
+            limit.tokens = 0.0;
+            limit.refilled = std::time::Instant::now();
+        }
+        let (to_java, mut java_rx) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let send_client = {
+            let sent = sent.clone();
+            move |s: String| {
+                sent.lock().unwrap().push(serde_json::from_str(&s).unwrap());
+                true
+            }
+        };
+        assert!(on_client_text(&app, &shared, 0, &to_java, &send_client, "{not json".into()).await);
+        assert!(java_rx.try_recv().is_err(), "malformed frame must be rate-limited before forwarding");
+        assert_eq!(sent.lock().unwrap().pop().unwrap()["error"]["code"], -32003);
+
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "203.0.113.1".parse().unwrap());
+        headers.append("x-forwarded-for", "198.51.100.2".parse().unwrap());
+        assert_eq!(join_forwarded_for(&headers).as_deref(), Some("203.0.113.1, 198.51.100.2"));
+
+        headers.insert("remote-user", "alice@example.com".parse().unwrap());
+        assert_eq!(extract_signed_on(&headers, Some("remote-user"), false).as_deref(), Some("alice@example.com"));
+        assert_eq!(extract_signed_on(&headers, Some("remote-user"), true).as_deref(), Some("alice"));
+        headers.insert("remote-user", "@example.com".parse().unwrap());
+        assert_eq!(extract_signed_on(&headers, Some("remote-user"), true), None);
+    }
 }

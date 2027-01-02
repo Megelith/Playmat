@@ -1,6 +1,7 @@
 import { imageResolver } from '../../core/images/useCardImage';
 import { showsBackFace, type CardFace, type CardImageRef, type ImageSize } from '../../core/images/imageLinks';
 import type { ResolvedCardStyle } from './cardTreatments/types';
+import { pictureCard, type TokenChoices } from './tokenArt';
 import { DEVICE_PICTURES, storePictures } from '../nativePictures';
 
 /**
@@ -20,7 +21,7 @@ export const MAX_HELD = 1500;
  * Warming waits its turn: at most this many pictures download at once, at low fetch priority, so a whole deck being
  * warmed never holds up the pictures the screen is showing right now (those load through their own <img>).
  */
-export const MAX_WARMING = 6;
+export const MAX_WARMING = 8;
 export type WarmPriority = 'high' | 'low';
 interface Waiting {
   src: string;
@@ -246,10 +247,10 @@ async function load(src: string, priority: WarmPriority): Promise<void> {
 const STORED_SIZES: ImageSize[] = ['small', 'normal', 'large', 'art_crop'];
 
 /**
- * The sizes a match shows a card at, in the order they are warmed: `small` for narrow permanents, piles and reveals,
- * `normal` for the hand, wide permanents and the stack, `large` for zoom and card detail.
+ * The sizes a match warms ahead of time: `normal` first (hand, wide permanents, stack, AND satisfies `small` via
+ * `resolveDecodedFallback` with zero extra fetch), then `large` for zoom and card detail.
  */
-export const MATCH_SIZES: ImageSize[] = ['small', 'normal', 'large'];
+export const MATCH_SIZES: ImageSize[] = ['normal', 'large'];
 
 /**
  * Warms all art and layer assets of an Atelier card style (base art, foreground pop-out, diorama planes, foil mask,
@@ -296,13 +297,117 @@ export function deckPictures(deck: { cards?: DeckEntry[]; sideboard?: DeckEntry[
     .map((card) => ({ name: card.cardName, setCode: card.setCode ?? undefined, cardNumber: card.cardNumber ?? undefined }));
 }
 
+/** Warm the pictures chosen in a player's token art settings (account or deck). */
+export function warmTokenChoices(choices: TokenChoices | null | undefined, priority: WarmPriority = 'low') {
+  if (!choices) return;
+  const tokens: CardImageRef[] = [];
+  for (const picture of Object.values(choices)) {
+    const card = pictureCard(picture);
+    if (card) tokens.push(card);
+  }
+  if (tokens.length > 0) warmCards(tokens, MATCH_SIZES, priority);
+}
+
 /**
  * Warm a deck that is about to be played (yours or a known opponent's) at the match's sizes, at low priority: it
  * downloads while the table is set up, and gives way to whatever the screen is showing.
  */
-export function warmDeck(deck: Parameters<typeof deckPictures>[0]) {
+export function warmDeck(deck: (Parameters<typeof deckPictures>[0] & { tokenArt?: TokenChoices }) | null | undefined) {
   const cards = deckPictures(deck);
   if (cards.length > 0) warmCards(cards, MATCH_SIZES, 'low');
+  warmTokenChoices(deck?.tokenArt, 'low');
+}
+
+/**
+ * Resolves once all `cards` have their requested sizes decoded, OR once `timeoutMs` elapses (never blocking
+ * indefinitely offline or when a CDN is slow). Resolves immediately when every card is already decoded or when
+ * running without a real browser Image decoder.
+ */
+export function warmCardsReady(
+  cards: Iterable<WarmableCard>,
+  sizes: ImageSize[] = ['normal'],
+  timeoutMs = 1200,
+): Promise<void> {
+  if (typeof Image === 'undefined') return Promise.resolve();
+  const resolver = tryImageResolver();
+  if (!resolver) return Promise.resolve();
+  const unique: WarmableCard[] = [];
+  const seenKeys = new Set<string>();
+  for (const card of cards) {
+    const key = dedupeKey(card);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    unique.push(card);
+  }
+  if (unique.length === 0) return Promise.resolve();
+  resolver.prefetch(unique);
+
+  const pendingUrls = new Set<string>();
+  let allResolved = true;
+  for (const card of unique) {
+    const faces: CardFace[] = card.transformable || card.secondCardFace
+      ? ['front', 'back']
+      : [showsBackFace(card) ? 'back' : 'front'];
+    for (const face of faces) {
+      for (const size of sizes) {
+        const src = resolver.resolve(card, face, size);
+        if (typeof src === 'string') {
+          if (!isDecoded(src)) pendingUrls.add(src);
+        } else if (src === null) {
+          allResolved = false;
+        }
+      }
+    }
+  }
+  if (allResolved && pendingUrls.size === 0) return Promise.resolve();
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let unsubscribe: () => void = () => undefined;
+    const timer = setTimeout(finish, timeoutMs);
+    const inFlight = new Set<string>();
+    const doneUrls = new Set<string>();
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    }
+
+    const pump = () => {
+      if (settled) return;
+      let complete = true;
+      for (const card of unique) {
+        const faces: CardFace[] = card.transformable || card.secondCardFace
+          ? ['front', 'back']
+          : [showsBackFace(card) ? 'back' : 'front'];
+        for (const face of faces) {
+          for (const size of sizes) {
+            const src = resolver.resolve(card, face, size);
+            if (src === null) {
+              complete = false;
+            } else if (typeof src === 'string' && !isDecoded(src) && !doneUrls.has(src)) {
+              complete = false;
+              if (!inFlight.has(src)) {
+                inFlight.add(src);
+                void warmImage(src, 'high').finally(() => {
+                  doneUrls.add(src);
+                  inFlight.delete(src);
+                  pump();
+                });
+              }
+            }
+          }
+        }
+      }
+      if (complete) finish();
+    };
+
+    unsubscribe = resolver.subscribe(pump);
+    pump();
+  });
 }
 
 /**
@@ -317,7 +422,7 @@ export function storeCards(cards: Iterable<CardImageRef>) {
 type WarmableCard = CardImageRef & { transformable?: boolean; secondCardFace?: CardImageRef };
 
 function dedupeKey(card: WarmableCard): string {
-  return `${card.expansionSetCode ?? card.setCode ?? ''}:${card.cardNumber ?? ''}:${card.name ?? ''}:${showsBackFace(card) ? 'b' : 'f'}:${card.transformable ? 't' : ''}`;
+  return `${card.expansionSetCode ?? card.setCode ?? ''}:${card.cardNumber ?? ''}:${card.imageFileName ?? ''}:${card.imageNumber ?? ''}:${card.name ?? ''}:${showsBackFace(card) ? 'b' : 'f'}:${card.transformable ? 't' : ''}`;
 }
 
 /** Calls `onLink` with each card's link at each size as the resolver learns them; device storage rides along. */

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { printsPowerToughness } from '../../core/game/cards';
 import { useCardImage } from '../../core/images/useCardImage';
 import { decodeImageNow, isDecoded, markDecoded, resolveDecodedFallback, warmStyleLayers } from './imageCache';
@@ -62,6 +62,8 @@ export interface CardFaceProps {
   tapped?: boolean;
   /** optional entrance flourish on mount (ETB / reveal) */
   entering?: boolean;
+  /** optional overlay badges rendered inside the card container (container-type: inline-size) */
+  overlay?: ReactNode;
   className?: string;
   style?: CSSProperties;
 }
@@ -81,6 +83,7 @@ export function CardFace({
   treatmentOverride,
   tapped,
   entering,
+  overlay,
   className,
   style,
 }: CardFaceProps) {
@@ -110,7 +113,7 @@ export function CardFace({
   // Identity of this card+face so a mounted CardFace changing sizes (e.g., permanent resizing across 140px, or
   // toggling a card style) retains its previous decoded image while the new one decodes, without ever keeping a
   // stale image from a different card.
-  const cardIdentity = `${card.expansionSetCode ?? card.setCode ?? ''}:${card.cardNumber ?? ''}:${card.name ?? ''}:${resolvedFace}`;
+  const cardIdentity = `${card.expansionSetCode ?? card.setCode ?? ''}:${card.cardNumber ?? ''}:${card.imageFileName ?? ''}:${card.imageNumber ?? ''}:${card.name ?? ''}:${resolvedFace}`;
 
   // Synchronous check for another already-decoded resolution of this exact card+face:
   // - equal/higher res (e.g. hand `normal` for battlefield `small`) satisfies immediately at zero network cost
@@ -294,6 +297,7 @@ export function CardFace({
                 {printsPowerToughness(card) && <span className={styles.stylePt}>{card.power}/{card.toughness}</span>}
               </span>
             )}
+            {overlay}
             {showImage && activeStyle && (
               <CardTreatmentOverlay
                 finish={activeStyle.finish}

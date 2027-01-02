@@ -141,7 +141,9 @@
   pointer-events: none;
 }
 
-.selected::after {
+/* also under the pointer: on a touch screen the card just tapped keeps :hover */
+.selected::after,
+.selected:hover::after {
   content: '';
   position: absolute;
   inset: 0;
@@ -313,31 +315,44 @@
   bottom: 3%;
   display: inline-flex;
   align-items: baseline;
-  gap: 4px;
+  gap: 1px;
   padding: 1px 7px;
   border-radius: 6px;
-  background: rgb(var(--mat-rgb) / 0.9);
+  background: rgb(var(--mat-rgb) / 0.92);
   box-shadow: 0 0 0 1px var(--ink-faint);
   font-family: var(--font-print);
   font-size: 17px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   color: var(--ink-strong);
   pointer-events: none;
   transform: scale(var(--badge, 1));
   transform-origin: bottom right;
 }
 
-.up {
-  color: var(--sage);
+.ptUp {
+  box-shadow: 0 0 0 1.25px rgb(var(--playable-rgb) / 0.72), 0 1px 4px rgb(var(--shade-rgb) / 0.45);
 }
 
-.down {
+.ptDown {
+  box-shadow: 0 0 0 1.25px rgb(var(--danger-rgb) / 0.78), 0 1px 4px rgb(var(--shade-rgb) / 0.45);
+}
+
+.stat_base {
+  color: var(--ink-strong);
+}
+
+.stat_up {
+  color: var(--playable-strong);
+}
+
+.stat_down {
   color: var(--danger-text);
 }
 
-.damage {
-  font-size: 21px;
-  color: var(--danger-text);
+.statSep {
+  margin: 0 0.5px;
+  color: var(--ink-dim);
 }
 
 .loyalty {
@@ -348,6 +363,8 @@
 
 .count {
   position: absolute;
+  /* over the card's ring, which would run through a second digit */
+  z-index: 1;
   top: -10px;
   right: -10px;
   padding: 1px 7px;
@@ -361,6 +378,14 @@
   white-space: nowrap;
   transform: scale(var(--badge, 1));
   transform-origin: top right;
+}
+
+/* a card of a pile that isn't drawn: only its place */
+.hidden {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
 }
 
 /* quick multi-select controls on a stack of identical targetable permanents (tokens, sacrifices) */
@@ -693,9 +718,26 @@
   left: -60%;
   width: 40%;
   background: linear-gradient(100deg, transparent, rgb(255 255 255 / 0.55) 45%, rgb(220 235 255 / 0.85) 50%, transparent 58%);
+  translate: 0 0;
   transform: skewX(-18deg);
   mix-blend-mode: screen;
   animation: kw-glint 4.5s ease-in-out infinite;
+}
+
+/* When the parent .card is rotated +90deg clockwise (tapped), sweep bottom-to-top in card-local space
+   so the glint travels left-to-right across the battlefield in absolute screen orientation (#654). */
+.body.tapped .fxStrike::before,
+.body.tapped .fxDoubleStrike::before,
+.body.tapped .fxDoubleStrike::after {
+  top: auto;
+  bottom: -60%;
+  left: -20%;
+  right: -20%;
+  width: auto;
+  height: 40%;
+  background: linear-gradient(10deg, transparent, rgb(255 255 255 / 0.55) 45%, rgb(220 235 255 / 0.85) 50%, transparent 58%);
+  transform: skewY(18deg);
+  animation-name: kw-glint-tapped;
 }
 
 .fxDoubleStrike::after {
@@ -712,6 +754,17 @@
   92%,
   100% {
     translate: 475% 0;
+  }
+}
+
+@keyframes kw-glint-tapped {
+  0%,
+  78% {
+    translate: 0 0;
+  }
+  92%,
+  100% {
+    translate: 0 -475%;
   }
 }
 

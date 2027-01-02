@@ -271,7 +271,7 @@
 
 @media (max-width: 960px) {
   .mat {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto auto;
   }
 
@@ -411,7 +411,12 @@
     flex: none;
     height: min(240px, 34dvh);
     margin-right: 0;
-    padding-right: 2px;
+    /* room for the lifted deck, which moves right */
+    padding-right: 14px;
+  }
+
+  .firstGameActions {
+    flex-wrap: wrap;
   }
 
   .mat {
@@ -432,6 +437,10 @@
   padding: 0 8px;
   font-size: var(--text-md);
   white-space: nowrap;
+}
+
+.queues > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .freeModes {

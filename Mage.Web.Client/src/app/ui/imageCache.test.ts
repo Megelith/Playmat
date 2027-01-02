@@ -43,9 +43,9 @@ afterEach(() => {
 });
 
 describe('warmCards', () => {
-  it('warms every size the match shows, smallest first for every card before the next size', async () => {
+  it('warms normal before large for every card (normal satisfies small via fallback)', async () => {
     const cache = await freshCache();
-    expect(cache.MATCH_SIZES).toEqual(['small', 'normal', 'large']);
+    expect(cache.MATCH_SIZES).toEqual(['normal', 'large']);
     cache.warmCards([{ name: 'A' }, { name: 'B' }]);
     await settle();
     // at most MAX_WARMING at once; finish them as they come
@@ -58,14 +58,13 @@ describe('warmCards', () => {
       await settle();
     }
     expect(seen).toEqual([
-      '/img/A-front-small.jpg', '/img/B-front-small.jpg',
       '/img/A-front-normal.jpg', '/img/B-front-normal.jpg',
       '/img/A-front-large.jpg', '/img/B-front-large.jpg',
     ]);
-    expect(cache.isDecoded('/img/B-front-small.jpg')).toBe(true);
+    expect(cache.isDecoded('/img/B-front-normal.jpg')).toBe(true);
   });
 
-  it('warms both faces of transformable double-faced cards and skips small when normal is already decoded', async () => {
+  it('warms both faces of transformable double-faced cards', async () => {
     const cache = await freshCache();
     cache.markDecoded('/img/Delver-front-normal.jpg');
     cache.warmCards([{ name: 'Delver', transformable: true } as CardImageRef & { transformable: boolean }]);
@@ -79,11 +78,25 @@ describe('warmCards', () => {
       await settle();
     }
     expect(seen).toEqual([
-      '/img/Delver-back-small.jpg',
       '/img/Delver-back-normal.jpg',
       '/img/Delver-front-large.jpg',
       '/img/Delver-back-large.jpg',
     ]);
+  });
+
+  it('warmCardsReady resolves when cards finish decoding or on timeout', async () => {
+    const cache = await freshCache();
+    let settled = false;
+    const ready = cache.warmCardsReady([{ name: 'A' }], ['normal'], 5000).then(() => { settled = true; });
+    await settle();
+    expect(settled).toBe(false);
+    loads.forEach((load) => load.finish());
+    await ready;
+    expect(settled).toBe(true);
+    // Already decoded: resolves immediately
+    loads = [];
+    await cache.warmCardsReady([{ name: 'A' }], ['normal'], 10);
+    expect(loads).toHaveLength(0);
   });
 });
 
@@ -152,14 +165,33 @@ describe('deckPictures', () => {
     cache.warmDeck({ cards: [{ cardName: 'Forest' }], sideboard: [{ cardName: 'Duress' }] });
     await settle();
     expect(loads.map((load) => load.src)).toEqual([
-      '/img/Forest-front-small.jpg',
-      '/img/Duress-front-small.jpg',
       '/img/Forest-front-normal.jpg',
       '/img/Duress-front-normal.jpg',
       '/img/Forest-front-large.jpg',
       '/img/Duress-front-large.jpg',
     ]);
     expect(loads.every((load) => load.fetchPriority === 'low')).toBe(true);
+  });
+
+  it('keeps distinct imageNumber token variants separate and warms deck tokenArt in warmDeck', async () => {
+    const cache = await freshCache();
+    resolver.resolve.mockImplementation((card: CardImageRef, face: string, size: ImageSize) =>
+      `/img/${card.expansionSetCode ?? card.setCode ?? ''}-${card.name}-${card.imageNumber ?? 0}-${face}-${size}.jpg`);
+    cache.warmCards([
+      { name: 'Food', expansionSetCode: 'ELD', imageNumber: 1, isToken: true, mageObjectType: 'TOKEN' },
+      { name: 'Food', expansionSetCode: 'ELD', imageNumber: 2, isToken: true, mageObjectType: 'TOKEN' },
+    ], ['normal']);
+    cache.warmDeck({ cards: [{ cardName: 'Gilded Goose' }], tokenArt: { Goblin: 'M10/Goblin' } });
+    await settle();
+    expect(loads.map((load) => load.src)).toEqual([
+      '/img/ELD-Food-1-front-normal.jpg',
+      '/img/ELD-Food-2-front-normal.jpg',
+      '/img/-Gilded Goose-0-front-normal.jpg',
+      '/img/-Gilded Goose-0-front-large.jpg',
+      '/img/M10-Goblin-0-front-normal.jpg',
+      '/img/M10-Goblin-0-front-large.jpg',
+    ]);
+    resolver.resolve.mockImplementation((card: CardImageRef, face: string, size: ImageSize) => `/img/${card.name}-${face}-${size}.jpg`);
   });
 });
 

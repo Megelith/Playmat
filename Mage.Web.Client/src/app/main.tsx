@@ -4,8 +4,7 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { createBrowserRouter, Navigate, Outlet, RouterProvider, useLocation, useNavigate } from 'react-router-dom';
 import './styles/base.css';
-import { installGlobalErrorHandlers, setReporter } from '../core/telemetry/reporter';
-import { serverReporter } from '../core/telemetry/serverReporter';
+import { installGlobalErrorHandlers, recentErrors, setReporter } from '../core/telemetry/reporter';
 import { api, rpc } from './connection';
 import { AppShell } from './AppShell';
 import { i18nReady } from './i18n';
@@ -69,6 +68,12 @@ useSession.subscribe((state) => {
   }
 });
 
+// iPhone and iPad (the only browsers with navigator.standalone) zoom the page in on a text field under 16px and leave it
+// that way. A maximum scale stops that; they still let the player pinch to zoom. Elsewhere it would block pinching.
+if ('standalone' in navigator) {
+  document.querySelector('meta[name="viewport"]')?.setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover');
+}
+
 // uncaught errors and unhandled rejections are reported (to the console by default) and kept for debugging
 installGlobalErrorHandlers();
 // lazy-attach online Browser Neural AI bridge on the first AI_EVAL_REQ event so entry bundle stays lean
@@ -90,11 +95,15 @@ rpc.onEvent((event) => {
     handleBrowserAiEvent(rpc, event, onFallback);
   });
 });
-// and sent to the game server too, while connected (the admin console lists them)
-setReporter(serverReporter(
-  (payload) => (rpc.getStatus() === 'open' ? api.clientReportError(payload) : Promise.resolve(false)),
-  { path: () => window.location.pathname, userAgent: navigator.userAgent, appVersion: import.meta.env.VITE_APP_VERSION },
-));
+// sent to the game server too, while connected (lazy chunk keeps the entry lean; buffered startup errors flush on attach)
+void import('../core/telemetry/serverReporter').then(({ recoverStaleChunk, serverReporter }) => {
+  const forward = serverReporter(
+    (payload) => (rpc.getStatus() === 'open' ? api.clientReportError(payload) : Promise.resolve(false)),
+    { path: () => window.location.pathname, userAgent: navigator.userAgent, appVersion: import.meta.env.VITE_APP_VERSION, onStaleChunk: recoverStaleChunk },
+  );
+  setReporter(forward);
+  for (const report of recentErrors()) forward(report);
+}).catch(() => undefined);
 
 // installable app with an offline shell; the dev server has no service worker, and the Android app ships its shell
 if (import.meta.env.PROD && !NATIVE_APP && 'serviceWorker' in navigator) {
@@ -182,6 +191,9 @@ const router = createBrowserRouter([
           },
           { path: '/train', lazy: () => import('./train/TrainScreen').then((m) => ({ Component: m.TrainScreen })) },
           { path: '/train/:tool', lazy: () => import('./train/TrainScreen').then((m) => ({ Component: m.TrainScreen })) },
+          { path: '/challenges', lazy: () => import('./screens/ChallengesScreen').then((m) => ({ Component: m.ChallengesScreen })) },
+          { path: '/challenges/:mode', lazy: () => import('./screens/ChallengesRoute').then((m) => ({ Component: m.ChallengesRoute })) },
+          { path: '/collection', lazy: () => import('./career/CosmeticCollectionScreen').then((m) => ({ Component: m.CosmeticCollectionScreen })) },
           { path: '/guide', lazy: () => import('./screens/GuideScreen').then((m) => ({ Component: m.GuideScreen })) },
           { path: '/history', lazy: () => import('./history/HistoryScreen').then((m) => ({ Component: m.HistoryScreen })) },
         ],

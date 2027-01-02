@@ -3,6 +3,7 @@ import {
   ShieldHalf, Skull, Sword, Swords, Users, Zap, type LucideIcon,
 } from 'lucide-react';
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
+import { computedStats, type ComputedStats } from '../../core/game/cardStats';
 import { roomDoors } from '../../core/game/rooms';
 import { keywordEffects, keywordMarks, type KeywordEffect, type MarkedKeyword } from '../../core/game/keywords';
 import type { PermanentView } from '../../protocol/generated/views';
@@ -12,7 +13,7 @@ import { CardFace } from '../ui/CardFace';
 import { useResolvedCardStyle } from '../ui/cardStyles';
 import { useCardStyleFxMode } from '../ui/cardTreatments/TableLightContext';
 import { CounterBadges } from './CounterBadges';
-import { ATTACHMENT_OFFSET_RATIO, cardKey, groupUnits, stackBadge, stackOffsetRatio, type PermanentGroup } from './boardModel';
+import { ATTACHMENT_OFFSET_RATIO, cardKey, drawnCount, groupUnits, stackBadge, stackOffsetRatio, type PermanentGroup } from './boardModel';
 import { useFlip } from './flip';
 import './matchMessages';
 import { useMatchUi } from './matchUi';
@@ -120,8 +121,32 @@ export const PermanentStack = memo(function PermanentStack(props: PermanentStack
   const chosenInStack = eligible.filter((member) => selected.has(member.id!));
   const unselectedInStack = eligible.filter((member) => !selected.has(member.id!));
 
+  // a pile draws a few of its cards: the next one to pick on top, and under them one that's chosen, to let go of; the
+  // rest are where the top one is, for the arrows and effects that look for them
+  const drawn = drawnCount(group);
+  const hides = group.members.length > drawn;
+  const members = hides ? pileOrder(group.members, clickable, selected, drawn) : group.members;
+  const top = members[0];
+
+  // the keyboard's focus goes on to the pile's top card when its own goes out of sight
+  const slot = useRef<HTMLDivElement>(null);
+  const focused = useRef<string | null>(null);
+  useEffect(() => {
+    if (!hides || !focused.current || document.activeElement !== document.body) return;
+    if (members.slice(0, drawn).some((member) => member.id === focused.current)) return;
+    const next = [...(slot.current?.querySelectorAll<HTMLElement>('[data-object-id][tabindex="0"]') ?? [])];
+    next.find((element) => element.dataset.objectId === top.id)?.focus({ preventScroll: true });
+  });
+
   return (
-    <div className={styles.slot} style={{ width: width * units.width, height: width * units.height }}>
+    <div
+      ref={slot}
+      className={styles.slot}
+      style={{ width: width * units.width, height: width * units.height }}
+      onFocus={(event) => { focused.current = (event.target as HTMLElement).dataset.objectId ?? null; }}
+      // (React doesn't say so for a card taken off the board: that one is still remembered)
+      onBlur={() => { focused.current = null; }}
+    >
       {group.attachments.map((attachment, index) => (
         <PlacedCard
           key={cardKey(attachment)}
@@ -132,7 +157,17 @@ export const PermanentStack = memo(function PermanentStack(props: PermanentStack
           depth={index}
         />
       ))}
-      {[...group.members].reverse().map((permanent, index, reversed) => (
+      {hides && members.slice(drawn).map((member) => (
+        <span
+          key={member.id}
+          className={styles.hidden}
+          style={{ width, height: width * CARD_RATIO, left: top.tapped ? (width * CARD_RATIO - width) / 2 : 0 }}
+          data-object-id={member.id}
+          data-hidden=""
+          aria-hidden="true"
+        />
+      ))}
+      {members.slice(0, drawn).reverse().map((permanent, index, reversed) => (
         <PlacedCard
           key={cardKey(permanent)}
           permanent={permanent}
@@ -141,6 +176,7 @@ export const PermanentStack = memo(function PermanentStack(props: PermanentStack
           top={group.attachments.length > 0 ? attachOffset : 0}
           depth={group.attachments.length + index}
           count={index === reversed.length - 1 ? count : null}
+          pile={hides && index === reversed.length - 1 ? group.members.length : undefined}
         />
       ))}
       {eligible.length >= 2 && onBatchSelect && (
@@ -202,15 +238,28 @@ export const PermanentStack = memo(function PermanentStack(props: PermanentStack
   );
 });
 
+/** A pile's members, those drawn first: the ones to pick next, with a chosen one kept among them. */
+function pileOrder(members: readonly PermanentView[], clickable: ReadonlySet<string>, selected: ReadonlySet<string>, drawn: number): PermanentView[] {
+  const chosen = members.filter((member) => selected.has(member.id!));
+  const next = members.filter((member) => !selected.has(member.id!) && clickable.has(member.id!));
+  const rest = members.filter((member) => !selected.has(member.id!) && !clickable.has(member.id!));
+  // (the last one chosen: that's the one just tapped)
+  const shown = chosen.slice(-1);
+  const before = next.slice(0, drawn - shown.length);
+  return [...before, ...shown, ...next.slice(before.length), ...chosen.slice(0, -1), ...rest];
+}
+
 interface PlacedCardProps extends PermanentStackProps {
   permanent: PermanentView;
   left: number;
   top: number;
   depth: number;
   count?: string | null;
+  /** the top card of a pile: how many it stands for */
+  pile?: number;
 }
 
-function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, blocking, forward, targeting, onClick, onBlockDrop, dropTargets, pending, left, top, depth, count }: PlacedCardProps) {
+function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, blocking, forward, targeting, onClick, onBlockDrop, dropTargets, pending, left, top, depth, count, pile }: PlacedCardProps) {
   const ref = useRef<HTMLDivElement>(null);
   const foilStageRef = useRef<HTMLDivElement>(null);
   const id = permanent.id!;
@@ -335,8 +384,8 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
     if (attacker) onBlockDrop?.(id, attacker);
   }
 
-  const damage = permanent.damage ?? 0;
   const isCreature = (permanent.cardTypes ?? []).includes('CREATURE');
+  const stats = isCreature ? computedStats(permanent) : null;
   const loyalty = permanent.loyalty || permanent.defense;
   const doors = roomDoors(permanent);
   // summoning sick: it can't attack or tap yet, so it dozes (the server's flag ignores haste; a hasty creature is awake)
@@ -378,7 +427,7 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
       role={isClickable ? 'button' : undefined}
       tabIndex={isClickable ? 0 : -1}
       onMouseDown={preventMatchObjectMouseFocus}
-      aria-label={describe(permanent, { tapped, asleep, isAttacking, isBlocking, isSelected, keywords: keywords.map((mark) => (mark.gained ? `${mark.name.toLowerCase()} (gained)` : mark.name.toLowerCase())) }) + (isClickable && targeting && !isSelected ? ', can be targeted' : '') + (isSource ? ', source of the ability' : '')}
+      aria-label={describe(permanent, { tapped, asleep, isAttacking, isBlocking, isSelected, keywords: keywords.map((mark) => (mark.gained ? `${mark.name.toLowerCase()} (gained)` : mark.name.toLowerCase())) }) + (isClickable && targeting && !isSelected ? ', can be targeted' : '') + (isSource ? ', source of the ability' : '') + (pile ? `, one of ${pile}` : '')}
       aria-pressed={isClickable ? isSelected : undefined}
       onClick={() => {
         if (suppressClick.current) {
@@ -489,10 +538,22 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
         </ul>
       )}
 
-      {isCreature && permanent.power !== undefined && (
-        <span className={[styles.pt, ptTone(permanent)].join(' ')}>
-          {permanent.power}/{permanent.toughness}
-          {damage > 0 && <span className={styles.damage}>−{damage}</span>}
+      {isCreature && stats && (
+        <span
+          className={[
+            styles.pt,
+            stats.damaged || stats.powerTone === 'down' || stats.toughnessTone === 'down'
+              ? styles.ptDown
+              : stats.powerTone === 'up' || stats.toughnessTone === 'up'
+                ? styles.ptUp
+                : '',
+          ].join(' ')}
+          title={ptTitle(stats)}
+          data-pt-plaque=""
+        >
+          <span className={styles[`stat_${stats.powerTone}`]}>{stats.power}</span>
+          <span className={styles.statSep}>/</span>
+          <span className={styles[`stat_${stats.toughnessTone}`]}>{stats.effectiveToughness}</span>
         </span>
       )}
       {!isCreature && loyalty && <span className={[styles.pt, styles.loyalty].join(' ')}>{loyalty}</span>}
@@ -502,21 +563,25 @@ function PlacedCard({ permanent, width, sleeve, clickable, selected, attacking, 
   );
 }
 
-function ptTone(permanent: PermanentView): string {
-  const base = permanent.original;
-  const power = Number(permanent.power);
-  const toughness = Number(permanent.toughness);
-  const basePower = Number(base?.power ?? permanent.power);
-  const baseToughness = Number(base?.toughness ?? permanent.toughness);
-  if (Number.isNaN(power) || Number.isNaN(basePower)) return '';
-  if (power > basePower || toughness > baseToughness) return styles.up;
-  if (power < basePower || toughness < baseToughness) return styles.down;
-  return '';
+function ptTitle(stats: ComputedStats): string | undefined {
+  if (!stats.modified) return undefined;
+  const parts: string[] = [];
+  if (stats.printedPower !== undefined && stats.printedToughness !== undefined) {
+    parts.push(`Printed ${stats.printedPower}/${stats.printedToughness}`);
+  }
+  if (stats.damage > 0) parts.push(`${stats.damage} damage`);
+  return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
 function describe(permanent: PermanentView, state: { tapped: boolean; asleep: boolean; isAttacking: boolean; isBlocking: boolean; isSelected: boolean; keywords: string[] }): string {
   const parts = [permanent.name ?? 'Permanent'];
-  if (permanent.power !== undefined && (permanent.cardTypes ?? []).includes('CREATURE')) parts.push(`${permanent.power}/${permanent.toughness}`);
+  if ((permanent.cardTypes ?? []).includes('CREATURE')) {
+    const stats = computedStats(permanent);
+    if (stats) {
+      const note = ptTitle(stats);
+      parts.push(note ? `${stats.power}/${stats.effectiveToughness} (${note.toLowerCase()})` : `${stats.power}/${stats.effectiveToughness}`);
+    }
+  }
   parts.push(...state.keywords);
   for (const door of roomDoors(permanent) ?? []) parts.push(`${door.name} ${door.unlocked ? 'unlocked' : 'locked'}`);
   if (state.tapped) parts.push('tapped');

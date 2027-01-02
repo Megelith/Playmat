@@ -7,11 +7,11 @@
 
 use crate::catalog::Catalog;
 use crate::limited::{
-    auto_build_limited_deck, bot_pick_index, generate_booster, generate_cube_packs, BoosterSetInfo, LimitedCard,
-    SeededRng,
+    auto_build_limited_deck, bot_pick_index, generate_booster, generate_cube_packs, limited_pool_to_deck_view,
+    BoosterSetInfo, LimitedCard, SeededRng,
 };
 use playmat_protocol::handlers::Caller;
-use playmat_protocol::jsonrpc::{Outcome, Request, INVALID_PARAMS};
+use playmat_protocol::jsonrpc::{Outcome, Request, INVALID_PARAMS, NOT_AUTHORIZED};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -488,6 +488,14 @@ impl TournamentSession {
         let Some(pair) = round.pairings.iter_mut().find(|p| p.match_id == match_id && !p.finished) else {
             return false;
         };
+        let Some(p2_id_ref) = pair.player2.as_deref() else {
+            return false;
+        };
+        if let Some(w) = winner_id {
+            if w != pair.player1 && w != p2_id_ref {
+                return false;
+            }
+        }
         pair.p1_wins = p1_wins;
         pair.p2_wins = p2_wins;
         pair.winner = winner_id.map(String::from);
@@ -700,12 +708,39 @@ pub struct EventManager {
     state: Mutex<EventState>,
 }
 
+const MAX_TOURNAMENT_SETS: usize = 12;
+const MAX_FINISHED_TOURNAMENTS: usize = 100;
+
+fn prune_finished_tournaments(st: &mut EventState) {
+    let mut finished: Vec<(String, u64)> = st
+        .tournaments
+        .iter()
+        .filter(|(_, t)| t.state == TournamentState::Finished)
+        .map(|(id, t)| (id.clone(), t.created_ms))
+        .collect();
+    if finished.len() <= MAX_FINISHED_TOURNAMENTS {
+        return;
+    }
+    finished.sort_by_key(|(_, created)| *created);
+    let to_remove = finished.len() - MAX_FINISHED_TOURNAMENTS;
+    for (tid, _) in finished.into_iter().take(to_remove) {
+        if let Some(removed) = st.tournaments.remove(&tid) {
+            st.by_table.remove(&removed.table_id);
+            if let Some(did) = removed.draft_id {
+                st.drafts.remove(&did);
+            }
+        }
+    }
+    st.drafts.retain(|_, d| !d.finished || st.tournaments.contains_key(&d.tournament_id));
+}
+
 #[derive(Default)]
 struct EventState {
     tournaments: HashMap<String, TournamentSession>,
     by_table: HashMap<String, String>,
     drafts: HashMap<String, DraftSession>,
     callbacks: Vec<EventCallback>,
+    launched_pairings: HashMap<(String, String), String>,
     seq: u64,
 }
 
@@ -722,6 +757,18 @@ impl EventManager {
     /// `TOURNAMENT_PAIRING`) for the gateway hub.
     pub fn drain_callbacks(&self) -> Vec<EventCallback> {
         std::mem::take(&mut self.state.lock().unwrap().callbacks)
+    }
+
+    /// Marks a tournament pairing as launched by the server on `table_id`.
+    pub fn register_launched_pairing(&self, tournament_id: &str, match_id: &str, table_id: &str) {
+        if tournament_id.is_empty() || match_id.is_empty() || table_id.is_empty() {
+            return;
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .launched_pairings
+            .insert((tournament_id.to_string(), match_id.to_string()), table_id.to_string());
     }
 
     /// Returns true if `(tournament_id, match_id)` is still an active unfinished pairing.
@@ -825,6 +872,18 @@ impl EventManager {
         Some(format!("tourney-chat-{tid}"))
     }
 
+    /// Checks whether `user` may join `chat_id` if it belongs to a tournament.
+    /// Returns `None` when `chat_id` does not correspond to a tournament chat room.
+    pub fn can_join_tournament_chat(&self, chat_id: &str, user: &str) -> Option<bool> {
+        let tid = chat_id.strip_prefix("tourney-chat-")?;
+        let st = self.state.lock().unwrap();
+        let t = st.tournaments.get(tid)?;
+        let member = t.owner.eq_ignore_ascii_case(user)
+            || t.players.iter().any(|p| p.name.eq_ignore_ascii_case(user))
+            || t.watchers.iter().any(|w| w.eq_ignore_ascii_case(user));
+        Some(member || t.password.is_empty())
+    }
+
     /// Submits a constructed Limited deck for `user` in a tournament (`deckSubmit` / `submitDeck`).
     pub fn submit_limited_deck(
         &self,
@@ -847,6 +906,12 @@ impl EventManager {
         let Some(player) = t.players.iter_mut().find(|p| p.name.eq_ignore_ascii_case(user)) else {
             return Err("Player not in tournament".into());
         };
+        if main_names.len() < 40 {
+            return Err("Limited deck must have at least 40 cards".into());
+        }
+        if main_names.len().saturating_add(sideboard_names.len()) > 250 {
+            return Err("Submitted deck exceeds maximum size (250 cards)".into());
+        }
         let mut remaining = player.pool.clone();
         let mut take_cards = |names: &[String]| -> Vec<LimitedCard> {
             let mut out = Vec::new();
@@ -869,7 +934,11 @@ impl EventManager {
             }
             out
         };
-        player.main_deck = take_cards(main_names);
+        let main_cards = take_cards(main_names);
+        if main_cards.len() < 40 {
+            return Err("Limited deck must have at least 40 valid cards from your pool".into());
+        }
+        player.main_deck = main_cards;
         player.sideboard = take_cards(sideboard_names);
         player.sideboard.extend(remaining);
         player.deck_submitted = true;
@@ -915,10 +984,36 @@ impl EventManager {
                 .map(|(k, _)| k.clone()),
         };
         let Some(tid) = tid else { return false };
+        if !st.launched_pairings.contains_key(&(tid.clone(), match_id.to_string())) {
+            return false;
+        }
         let Some(t) = st.tournaments.get_mut(&tid) else { return false };
-        let winner_id = winner.filter(|w| !w.is_empty()).and_then(|w| {
-            t.players.iter().find(|p| p.player_id == w || p.name.eq_ignore_ascii_case(w)).map(|p| p.player_id.clone())
-        });
+        let Some(pair) =
+            t.rounds.last().and_then(|r| r.pairings.iter().find(|p| p.match_id == match_id && !p.finished))
+        else {
+            return false;
+        };
+        let Some(p2_id) = pair.player2.as_deref() else {
+            return false;
+        };
+        let p1_id = pair.player1.as_str();
+        let winner_id = match winner.filter(|w| !w.is_empty()) {
+            Some(w) => {
+                let Some(resolved) = t
+                    .players
+                    .iter()
+                    .find(|p| p.player_id == w || p.name.eq_ignore_ascii_case(w))
+                    .map(|p| p.player_id.clone())
+                else {
+                    return false;
+                };
+                if resolved != p1_id && resolved != p2_id {
+                    return false;
+                }
+                Some(resolved)
+            }
+            None => None,
+        };
         let prev_rounds = t.rounds.len();
         if !t.record_match_result(match_id, winner_id.as_deref(), p1_wins, p2_wins) {
             return false;
@@ -927,6 +1022,7 @@ impl EventManager {
         let finished_now = t.state == TournamentState::Finished;
         let view = t.tournament_view();
         let tid_c = t.tournament_id.clone();
+        st.launched_pairings.remove(&(tid.clone(), match_id.to_string()));
         st.callbacks.push(EventCallback {
             user: None,
             method: "TOURNAMENT_UPDATE".into(),
@@ -941,6 +1037,7 @@ impl EventManager {
                 object_id: tid_c,
                 data: view,
             });
+            prune_finished_tournaments(&mut st);
         }
         true
     }
@@ -1010,32 +1107,47 @@ impl EventManager {
             }
             "roomJoinTournament" => {
                 let Some(user) = caller.user.clone() else {
-                    return Outcome::error(INVALID_PARAMS, "Login required");
+                    return Outcome::error(NOT_AUTHORIZED, "Login required");
                 };
                 let table_id = str_p(2);
-                let name = {
+                let player_type = str_p(4);
+                let is_human = player_type.trim().is_empty() || player_type.trim().eq_ignore_ascii_case("HUMAN");
+                let name = if is_human {
+                    user.clone()
+                } else {
                     let raw = str_p(3);
-                    if raw.is_empty() {
-                        user
+                    if raw.trim().is_empty() {
+                        "Bot".to_string()
                     } else {
-                        raw
+                        raw.trim().to_string()
                     }
                 };
-                let player_type = str_p(4);
                 let skill = p(5).as_i64().unwrap_or(5) as i32;
                 let deck = request.params.get(6).filter(|v| v.is_object()).cloned();
                 let password = str_p(7);
-                match self.join_tournament_with_deck(&table_id, &name, &player_type, skill, &password, deck) {
+                match self.join_tournament_with_deck_as(
+                    Some(&user),
+                    &table_id,
+                    &name,
+                    &player_type,
+                    skill,
+                    &password,
+                    deck,
+                ) {
                     Ok(ok) => Outcome::Result(json!(ok)),
                     Err(e) => Outcome::error(INVALID_PARAMS, e),
                 }
             }
             "roomWatchTournament" => {
                 let Some(user) = caller.user.clone() else {
-                    return Outcome::error(INVALID_PARAMS, "Login required");
+                    return Outcome::error(NOT_AUTHORIZED, "Login required");
                 };
                 let table_id = str_p(1);
-                Outcome::Result(json!(self.watch_tournament(&table_id, &user)))
+                let password = str_p(2);
+                match self.watch_tournament_as(&table_id, &user, caller.admin, &password) {
+                    Ok(ok) => Outcome::Result(json!(ok)),
+                    Err(e) => Outcome::error(NOT_AUTHORIZED, e),
+                }
             }
             "tournamentStart" => {
                 let Some(user) = caller.user.clone() else {
@@ -1142,12 +1254,13 @@ impl EventManager {
         };
         let pairing_system =
             if lower.contains("elimination") { PairingSystem::SingleElimination } else { PairingSystem::Swiss };
-        let sets: Vec<String> = opts["setCodes"]
+        let mut sets: Vec<String> = opts["setCodes"]
             .as_array()
             .or_else(|| opts["boosters"].as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .filter(|v: &Vec<String>| !v.is_empty())
             .unwrap_or_else(|| vec!["FDN".into(), "FDN".into(), "FDN".into()]);
+        sets.truncate(MAX_TOURNAMENT_SETS);
         let max_players =
             opts["numberSeats"].as_u64().or_else(|| opts["seats"].as_u64()).unwrap_or(8).clamp(2, 64) as usize;
         let total_rounds = opts["numberRounds"].as_u64().unwrap_or(3).clamp(1, 10) as usize;
@@ -1184,6 +1297,7 @@ impl EventManager {
         let view = session.table_view();
         st.by_table.insert(table_id, tournament_id.clone());
         st.tournaments.insert(tournament_id, session);
+        prune_finished_tournaments(&mut st);
         view
     }
 
@@ -1207,6 +1321,20 @@ impl EventManager {
         password: &str,
         deck: Option<Value>,
     ) -> Result<bool, String> {
+        self.join_tournament_with_deck_as(None, table_id, name, player_type, skill, password, deck)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_tournament_with_deck_as(
+        &self,
+        caller: Option<&str>,
+        table_id: &str,
+        name: &str,
+        player_type: &str,
+        skill: i32,
+        password: &str,
+        deck: Option<Value>,
+    ) -> Result<bool, String> {
         let mut st = self.state.lock().unwrap();
         let tid = st
             .by_table
@@ -1221,10 +1349,21 @@ impl EventManager {
         if t.players.len() >= t.max_players {
             return Err("Tournament is full".into());
         }
-        if !t.password.is_empty() && t.password != password {
+        if !t.password.is_empty() && t.password != password && !caller.is_some_and(|c| t.owner.eq_ignore_ascii_case(c))
+        {
             return Err("Wrong tournament password".into());
         }
-        let human = player_type.is_empty() || player_type.eq_ignore_ascii_case("HUMAN");
+        let human = player_type.trim().is_empty() || player_type.trim().eq_ignore_ascii_case("HUMAN");
+        if !human {
+            if let Some(c) = caller {
+                if !t.owner.eq_ignore_ascii_case(c) {
+                    return Err("Only the tournament owner can add AI players".into());
+                }
+            }
+        }
+        if human && t.players.iter().any(|p| p.human && p.name.eq_ignore_ascii_case(name)) {
+            return Err("Player is already in this tournament".into());
+        }
         let mut rng = SeededRng::new(t.seed.wrapping_add(t.players.len() as u64 + 17));
         t.players.push(TournamentPlayer {
             player_id: rng.next_uuid(),
@@ -1251,18 +1390,33 @@ impl EventManager {
     }
 
     pub fn watch_tournament(&self, table_id: &str, user: &str) -> bool {
+        self.watch_tournament_as(table_id, user, false, "").unwrap_or(false)
+    }
+
+    pub fn watch_tournament_as(
+        &self,
+        table_id: &str,
+        user: &str,
+        is_admin: bool,
+        password: &str,
+    ) -> Result<bool, String> {
         let mut st = self.state.lock().unwrap();
         let tid = st
             .by_table
             .get(table_id)
             .cloned()
             .or_else(|| st.tournaments.contains_key(table_id).then(|| table_id.to_string()));
-        let Some(tid) = tid else { return false };
-        if let Some(t) = st.tournaments.get_mut(&tid) {
-            t.watchers.insert(user.to_string());
-            return true;
+        let Some(tid) = tid else { return Ok(false) };
+        let Some(t) = st.tournaments.get_mut(&tid) else { return Ok(false) };
+        if !t.password.is_empty() && !is_admin {
+            let is_member =
+                t.owner.eq_ignore_ascii_case(user) || t.players.iter().any(|p| p.name.eq_ignore_ascii_case(user));
+            if !is_member && t.password != password {
+                return Err("Wrong tournament password".into());
+            }
         }
-        false
+        t.watchers.insert(user.to_string());
+        Ok(true)
     }
 
     pub async fn start_tournament(
@@ -1283,6 +1437,9 @@ impl EventManager {
             let t = st.tournaments.get(&tid).ok_or("Tournament not found")?;
             if !t.owner.eq_ignore_ascii_case(user) {
                 return Err("Only the tournament owner can start it".into());
+            }
+            if t.state != TournamentState::Waiting {
+                return Err("Tournament has already started".into());
             }
             if t.players.len() < 2 {
                 return Err("Need at least 2 players to start".into());
@@ -1314,6 +1471,9 @@ impl EventManager {
 
         {
             let t = st.tournaments.get_mut(&tid).ok_or("Tournament not found")?;
+            if t.state != TournamentState::Waiting {
+                return Err("Tournament has already started".into());
+            }
             match format {
                 TournamentFormat::Draft(kind) => {
                     let draft_id = rng.next_uuid();
@@ -1420,12 +1580,11 @@ impl EventManager {
                                 method: "CONSTRUCT".into(),
                                 object_id: t.table_id.clone(),
                                 data: json!({
+                                    "currentTableId": t.table_id,
                                     "tableId": t.table_id,
+                                    "time": t.construct_secs,
                                     "timeout": t.construct_secs,
-                                    "deck": {
-                                        "cards": [],
-                                        "sideboard": p.pool.iter().map(LimitedCard::deck_entry_json).collect::<Vec<_>>(),
-                                    }
+                                    "deck": limited_pool_to_deck_view(&p.pool),
                                 }),
                             });
                         }
@@ -1626,12 +1785,11 @@ impl EventManager {
                     method: "CONSTRUCT".into(),
                     object_id: table_id.clone(),
                     data: json!({
+                        "currentTableId": table_id,
                         "tableId": table_id,
+                        "time": construct_secs,
                         "timeout": construct_secs,
-                        "deck": {
-                            "cards": [],
-                            "sideboard": p.pool.iter().map(LimitedCard::deck_entry_json).collect::<Vec<_>>(),
-                        }
+                        "deck": limited_pool_to_deck_view(&p.pool),
                     }),
                 });
             }
@@ -1808,5 +1966,279 @@ mod tests {
             assert!(r2.iter().any(|p| (p.player1 == p1 && p.player2.as_deref() == Some(p2.as_str()))
                 || (p.player1 == p2 && p.player2.as_deref() == Some(p1.as_str()))));
         }
+    }
+
+    #[tokio::test]
+    async fn security_record_match_result_requires_launched_pairing_and_valid_winner() {
+        let mgr = EventManager::new();
+        let tv = mgr.create_tournament(
+            "Alice",
+            "room-1",
+            &json!({"tournamentType": "Constructed Swiss", "numberSeats": 4, "numberRounds": 2}),
+        );
+        let table_id = tv["tableId"].as_str().unwrap().to_string();
+        let tid = tv["tournamentId"].as_str().unwrap().to_string();
+        for name in ["Alice", "Bob", "Carol", "Dave"] {
+            mgr.join_tournament(&table_id, name, "HUMAN", 5, "").unwrap();
+        }
+        mgr.start_tournament(&table_id, "Alice", None).await.unwrap();
+
+        let (m1, p1, outsider) = {
+            let st = mgr.state.lock().unwrap();
+            let t = st.tournaments.get(&tid).unwrap();
+            let pair = &t.rounds[0].pairings[0];
+            let p2 = pair.player2.as_deref().unwrap();
+            let outsider =
+                t.players.iter().find(|p| p.player_id != pair.player1 && p.player_id != p2).unwrap().player_id.clone();
+            (pair.match_id.clone(), pair.player1.clone(), outsider)
+        };
+
+        // Unlaunched pairing rejected
+        assert!(!mgr.record_match_result(Some(&tid), &m1, Some(&p1), 2, 0));
+
+        // Once server marks pairing launched, outsider and unknown winners are still rejected
+        mgr.register_launched_pairing(&tid, &m1, "server-table-1");
+        assert!(!mgr.record_match_result(Some(&tid), &m1, Some(&outsider), 2, 0));
+        assert!(!mgr.record_match_result(Some(&tid), &m1, Some("NoSuchPlayer"), 2, 0));
+
+        // Valid pairing player accepted, then replay rejected
+        assert!(mgr.record_match_result(Some(&tid), &m1, Some(&p1), 2, 0));
+        assert!(!mgr.record_match_result(Some(&tid), &m1, Some(&p1), 2, 0));
+    }
+
+    #[tokio::test]
+    async fn security_join_tournament_and_start_enforce_owner_name_duplicates_and_waiting() {
+        let mgr = EventManager::new();
+        let tv = mgr.create_tournament(
+            "Alice",
+            "room-1",
+            &json!({"tournamentType": "Constructed Swiss", "numberSeats": 4, "password": "tpass"}),
+        );
+        let table_id = tv["tableId"].as_str().unwrap().to_string();
+        let tid = tv["tournamentId"].as_str().unwrap().to_string();
+        let bob = Caller { user: Some("Bob".into()), connection: 2, ..Caller::default() };
+        let alice = Caller { user: Some("Alice".into()), connection: 1, ..Caller::default() };
+
+        // Non-owner cannot add AI seat (with or without password)
+        assert!(matches!(
+            mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(1)),
+                    method: "roomJoinTournament".into(),
+                    params: vec![
+                        json!("s2"),
+                        json!("room-1"),
+                        json!(table_id),
+                        json!("Bot"),
+                        json!("COMPUTER_MAD"),
+                        json!(5),
+                        json!(null),
+                        json!("tpass")
+                    ],
+                },
+                None,
+            )
+            .await,
+            Outcome::Error { .. }
+        ));
+        assert!(matches!(
+            mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(2)),
+                    method: "roomJoinTournament".into(),
+                    params: vec![
+                        json!("s2"),
+                        json!("room-1"),
+                        json!(table_id),
+                        json!("Bot"),
+                        json!("COMPUTER_MAD"),
+                        json!(5),
+                        json!(null),
+                        json!("")
+                    ],
+                },
+                None,
+            )
+            .await,
+            Outcome::Error { .. }
+        ));
+
+        // Human name spoof forced to caller ("Bob")
+        assert_eq!(
+            mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(3)),
+                    method: "roomJoinTournament".into(),
+                    params: vec![
+                        json!("s2"),
+                        json!("room-1"),
+                        json!(table_id),
+                        json!("Alice"),
+                        json!("HUMAN"),
+                        json!(5),
+                        json!(null),
+                        json!("tpass")
+                    ],
+                },
+                None,
+            )
+            .await,
+            Outcome::Result(json!(true))
+        );
+        // Duplicate human rejected
+        assert!(matches!(
+            mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(4)),
+                    method: "roomJoinTournament".into(),
+                    params: vec![
+                        json!("s2"),
+                        json!("room-1"),
+                        json!(table_id),
+                        json!("Bob"),
+                        json!("HUMAN"),
+                        json!(5),
+                        json!(null),
+                        json!("tpass")
+                    ],
+                },
+                None,
+            )
+            .await,
+            Outcome::Error { .. }
+        ));
+
+        // Owner can join and add AI without supplying password again
+        assert_eq!(
+            mgr.call(
+                &alice,
+                &Request {
+                    id: Some(json!(5)),
+                    method: "roomJoinTournament".into(),
+                    params: vec![
+                        json!("s1"),
+                        json!("room-1"),
+                        json!(table_id),
+                        json!("Alice"),
+                        json!("HUMAN"),
+                        json!(5)
+                    ],
+                },
+                None,
+            )
+            .await,
+            Outcome::Result(json!(true))
+        );
+        {
+            let st = mgr.state.lock().unwrap();
+            let t = st.tournaments.get(&tid).unwrap();
+            let names: Vec<&str> = t.players.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, vec!["Bob", "Alice"]);
+        }
+
+        // First start succeeds; second start fails because state != Waiting
+        assert!(mgr.start_tournament(&table_id, "Alice", None).await.is_ok());
+        assert!(mgr.start_tournament(&table_id, "Alice", None).await.is_err());
+
+        // Chat policy check on passworded tournament
+        let tchat = mgr.tournament_chat_id(&tid).unwrap();
+        assert_eq!(mgr.can_join_tournament_chat(&tchat, "Alice"), Some(true));
+        assert_eq!(mgr.can_join_tournament_chat(&tchat, "Bob"), Some(true));
+        assert_eq!(mgr.can_join_tournament_chat(&tchat, "Stranger"), Some(false));
+        assert_eq!(mgr.can_join_tournament_chat("tourney-chat-unknown", "Alice"), None);
+    }
+
+    #[test]
+    fn pass2_watch_password_limited_deck_bounds_sets_cap_and_prune() {
+        let mgr = EventManager::new();
+        let many_sets: Vec<Value> = (0..25).map(|i| json!(format!("S{i:02}"))).collect();
+        let tv = mgr.create_tournament(
+            "Alice",
+            "room-1",
+            &json!({
+                "tournamentType": "Sealed Swiss",
+                "numberSeats": 2,
+                "password": "tpass",
+                "setCodes": many_sets,
+            }),
+        );
+        let table_id = tv["tableId"].as_str().unwrap().to_string();
+        let tid = tv["tournamentId"].as_str().unwrap().to_string();
+        {
+            let st = mgr.state.lock().unwrap();
+            assert_eq!(st.tournaments.get(&tid).unwrap().sets.len(), MAX_TOURNAMENT_SETS);
+        }
+
+        let bob = Caller { user: Some("Bob".into()), connection: 2, ..Caller::default() };
+        let alice = Caller { user: Some("Alice".into()), connection: 1, ..Caller::default() };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        // #16: passworded tournament watch rejects non-member without password, allows with password or owner
+        assert!(matches!(
+            rt.block_on(mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(1)),
+                    method: "roomWatchTournament".into(),
+                    params: vec![json!("s2"), json!(table_id)],
+                },
+                None,
+            )),
+            Outcome::Error { code: NOT_AUTHORIZED, .. }
+        ));
+        assert_eq!(
+            rt.block_on(mgr.call(
+                &bob,
+                &Request {
+                    id: Some(json!(2)),
+                    method: "roomWatchTournament".into(),
+                    params: vec![json!("s2"), json!(table_id), json!("tpass")],
+                },
+                None,
+            )),
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            rt.block_on(mgr.call(
+                &alice,
+                &Request {
+                    id: Some(json!(3)),
+                    method: "roomWatchTournament".into(),
+                    params: vec![json!("s1"), json!(table_id)],
+                },
+                None,
+            )),
+            Outcome::Result(json!(true))
+        );
+
+        // #17: submit_limited_deck enforces >= 40 valid cards and <= 250 total cards
+        mgr.join_tournament(&table_id, "Alice", "HUMAN", 5, "tpass").unwrap();
+        mgr.join_tournament(&table_id, "Bot", "COMPUTER_MAD", 5, "tpass").unwrap();
+        rt.block_on(mgr.start_tournament(&table_id, "Alice", None)).unwrap();
+        let short_deck: Vec<String> = vec!["Mountain".into(); 39];
+        assert!(mgr.submit_limited_deck(&table_id, "Alice", &short_deck, &[]).is_err());
+        let oversized_deck: Vec<String> = vec!["Mountain".into(); 251];
+        assert!(mgr.submit_limited_deck(&table_id, "Alice", &oversized_deck, &[]).is_err());
+        let valid_deck: Vec<String> = vec!["Mountain".into(); 40];
+        assert!(mgr.submit_limited_deck(&table_id, "Alice", &valid_deck, &[]).unwrap());
+
+        // #22c: finished tournaments are pruned past MAX_FINISHED_TOURNAMENTS (100)
+        for i in 0..105 {
+            let v = mgr.create_tournament("Alice", "room-1", &json!({"name": format!("Old {i}")}));
+            let old_tid = v["tournamentId"].as_str().unwrap().to_string();
+            let mut st = mgr.state.lock().unwrap();
+            if let Some(t) = st.tournaments.get_mut(&old_tid) {
+                t.state = TournamentState::Finished;
+                t.created_ms = i as u64;
+            }
+        }
+        let _ = mgr.create_tournament("Alice", "room-1", &json!({"name": "Trigger prune"}));
+        let finished_count =
+            mgr.state.lock().unwrap().tournaments.values().filter(|t| t.state == TournamentState::Finished).count();
+        assert!(finished_count <= MAX_FINISHED_TOURNAMENTS);
     }
 }

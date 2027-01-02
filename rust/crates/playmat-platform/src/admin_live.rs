@@ -28,6 +28,10 @@ pub const METHODS: &[&str] = &[
     "adminUpdateRollback",
     "adminSelfPlayStatus",
     "adminSelfPlaySet",
+    "adminImageWarmStatus",
+    "adminImageWarmStart",
+    "adminImageWarmStop",
+    "adminImageWarmSchedule",
     "testEndGame",
     "testConcedeMatch",
 ];
@@ -58,6 +62,7 @@ pub struct AdminLiveManager {
     started_at: i64,
     updates_dir: PathBuf,
     selfplay_dir: PathBuf,
+    image_warmer: Arc<crate::image_warmer::ImageWarmer>,
     state: Mutex<AdminLiveState>,
 }
 
@@ -74,12 +79,16 @@ impl AdminLiveManager {
         updates_dir: PathBuf,
         selfplay_dir: PathBuf,
     ) -> Arc<Self> {
+        let warmer_state =
+            std::env::var("XMAGE_PLATFORM_DB_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from);
+        let image_warmer = crate::image_warmer::ImageWarmer::from_env(warmer_state);
         Arc::new(Self {
             sessions,
             lobby,
             started_at: now_ms(),
             updates_dir,
             selfplay_dir,
+            image_warmer,
             state: Mutex::new(AdminLiveState {
                 selfplay_paused: false,
                 selfplay_quiet_utc: String::new(),
@@ -88,6 +97,10 @@ impl AdminLiveManager {
                 selfplay_jobs: 1,
             }),
         })
+    }
+
+    pub fn image_warmer(&self) -> Arc<crate::image_warmer::ImageWarmer> {
+        self.image_warmer.clone()
     }
 
     pub fn handles(&self, method: &str) -> bool {
@@ -121,47 +134,81 @@ impl AdminLiveManager {
                 Outcome::Result(Value::Array(users))
             }
             "adminDisconnectUser" | "adminEndUserSession" => {
-                if let Err(o) = self.sessions.require_staff(caller, 1).await {
-                    return o;
-                }
+                let (actor, actor_rank) = match self.sessions.require_staff_with_rank(caller, 1).await {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
                 let target_sid = p.get(1).and_then(Value::as_str).unwrap_or("");
                 let reason = p.get(2).and_then(Value::as_str).unwrap_or("Disconnected by staff");
+                let Some(target_user) = self.sessions.session_user_by_id(target_sid) else {
+                    return Outcome::Result(Value::Bool(false));
+                };
+                if let Err(o) = self.sessions.check_moderation_target(&actor, actor_rank, &target_user, false).await {
+                    return o;
+                }
                 let ok = self.sessions.end_session_by_id(target_sid, reason);
+                if ok {
+                    self.sessions.record_audit(&actor, "user.disconnect", Some(&target_user), Some(reason), None).await;
+                }
                 Outcome::Result(Value::Bool(ok))
             }
             "adminMuteUser" => {
-                if let Err(o) = self.sessions.require_staff(caller, 1).await {
+                let (actor, actor_rank) = match self.sessions.require_staff_with_rank(caller, 1).await {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
+                if let Err(o) = self.sessions.check_moderation_target(&actor, actor_rank, user, false).await {
                     return o;
                 }
-                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
-                let minutes = p.get(2).and_then(Value::as_i64).unwrap_or(0).max(0);
+                let minutes = p.get(2).and_then(Value::as_i64).unwrap_or(0).clamp(0, 525_600);
                 self.sessions.set_muted(user, minutes).await;
+                let detail = format!("{minutes}m");
+                self.sessions.record_audit(&actor, "user.mute", Some(user), Some(&detail), None).await;
                 Outcome::Result(Value::Bool(true))
             }
             "adminLockUser" => {
-                if let Err(o) = self.sessions.require_staff(caller, 2).await {
+                let (actor, actor_rank) = match self.sessions.require_staff_with_rank(caller, 2).await {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
+                if let Err(o) = self.sessions.check_moderation_target(&actor, actor_rank, user, true).await {
                     return o;
                 }
-                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
-                let minutes = p.get(2).and_then(Value::as_i64).unwrap_or(0).max(0);
+                let minutes = p.get(2).and_then(Value::as_i64).unwrap_or(0).clamp(0, 525_600);
                 self.sessions.set_locked(user, minutes).await;
+                let detail = format!("{minutes}m");
+                self.sessions.record_audit(&actor, "user.lock", Some(user), Some(&detail), None).await;
                 Outcome::Result(Value::Bool(true))
             }
             "adminActivateUser" => {
-                if let Err(o) = self.sessions.require_staff(caller, 2).await {
-                    return o;
-                }
+                let (actor, actor_rank) = match self.sessions.require_staff_with_rank(caller, 2).await {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
                 let user = p.get(1).and_then(Value::as_str).unwrap_or("");
                 let active = p.get(2).and_then(Value::as_bool).unwrap_or(true);
+                if let Err(o) = self.sessions.check_moderation_target(&actor, actor_rank, user, !active).await {
+                    return o;
+                }
                 self.sessions.set_active(user, active).await;
+                let action = if active { "user.activate" } else { "user.deactivate" };
+                self.sessions.record_audit(&actor, action, Some(user), None, None).await;
                 Outcome::Result(Value::Bool(true))
             }
             "adminToggleActivateUser" => {
-                if let Err(o) = self.sessions.require_staff(caller, 2).await {
+                let (actor, actor_rank) = match self.sessions.require_staff_with_rank(caller, 2).await {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
+                if let Err(o) = self.sessions.check_moderation_target(&actor, actor_rank, user, true).await {
                     return o;
                 }
-                let user = p.get(1).and_then(Value::as_str).unwrap_or("");
-                self.sessions.toggle_active(user).await;
+                let now_active = self.sessions.toggle_active(user).await;
+                let action = if now_active { "user.activate" } else { "user.deactivate" };
+                self.sessions.record_audit(&actor, action, Some(user), None, None).await;
                 Outcome::Result(Value::Bool(true))
             }
             "adminTableRemove" => {
@@ -236,6 +283,61 @@ impl AdminLiveManager {
                     return o;
                 }
                 Outcome::Result(self.build_selfplay_view())
+            }
+            "adminImageWarmStatus" => {
+                if let Err(o) = self.sessions.require_staff(caller, 2).await {
+                    return o;
+                }
+                Outcome::Result(self.image_warmer.status())
+            }
+            "adminImageWarmStart" => {
+                let actor = match self.sessions.require_staff(caller, 2).await {
+                    Ok(a) => a,
+                    Err(o) => return o,
+                };
+                let scope = p.first().and_then(Value::as_str);
+                let sizes: Option<Vec<String>> = p
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                let rate = p.get(2).and_then(Value::as_f64);
+                match self.image_warmer.start(scope, sizes.as_deref(), rate) {
+                    Ok(status) => {
+                        self.sessions.record_audit(&actor, "images.warm.start", None, None, scope).await;
+                        Outcome::Result(status)
+                    }
+                    Err(err) => Outcome::error(INVALID_PARAMS, err),
+                }
+            }
+            "adminImageWarmStop" => {
+                let actor = match self.sessions.require_staff(caller, 2).await {
+                    Ok(a) => a,
+                    Err(o) => return o,
+                };
+                let status = self.image_warmer.stop();
+                self.sessions.record_audit(&actor, "images.warm.stop", None, None, None).await;
+                Outcome::Result(status)
+            }
+            "adminImageWarmSchedule" => {
+                let actor = match self.sessions.require_staff(caller, 2).await {
+                    Ok(a) => a,
+                    Err(o) => return o,
+                };
+                let nightly = p.first().and_then(Value::as_bool).unwrap_or(false);
+                let scope = p.get(1).and_then(Value::as_str);
+                let sizes: Option<Vec<String>> = p
+                    .get(2)
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                let rate = p.get(3).and_then(Value::as_f64);
+                match self.image_warmer.schedule(nightly, scope, sizes.as_deref(), rate) {
+                    Ok(status) => {
+                        let detail = format!("nightly={nightly}");
+                        self.sessions.record_audit(&actor, "images.warm.schedule", None, None, Some(&detail)).await;
+                        Outcome::Result(status)
+                    }
+                    Err(err) => Outcome::error(INVALID_PARAMS, err),
+                }
             }
             "adminSelfPlaySet" => {
                 let actor = match self.sessions.require_staff(caller, 2).await {
@@ -1341,5 +1443,201 @@ mod tests {
         assert_eq!(disk_settings["jobs"], 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn moderation_enforces_rank_hierarchy_self_guard_clamp_and_audit() {
+        let cfg = ServerConfig { accounts: true, owner: "Owner".into(), ..ServerConfig::default() };
+        let sessions = SessionManager::in_memory(cfg).await.unwrap();
+        let events = EventManager::new();
+        let lobby = LobbyManager::in_memory(sessions.clone(), events).await.unwrap();
+        let admin = AdminLiveManager::new(sessions.clone(), lobby);
+
+        let (tx_mod, _rx_mod) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_adm, _rx_adm) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_usr, _rx_usr) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_own, _rx_own) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx_own);
+        sessions.register_connection(2, "127.0.0.2", tx_adm);
+        sessions.register_connection(3, "127.0.0.3", tx_mod);
+        sessions.register_connection(4, "127.0.0.4", tx_usr);
+
+        let owner = owner_caller();
+        for (u, e) in [
+            ("Owner", "owner@example.com"),
+            ("AdminA", "admina@example.com"),
+            ("AdminB", "adminb@example.com"),
+            ("ModA", "moda@example.com"),
+            ("Player", "player@example.com"),
+        ] {
+            assert_eq!(
+                sessions
+                    .call(&owner, &req("authRegister", vec![json!(""), json!(u), json!("password123"), json!(e)]),)
+                    .await,
+                Outcome::Result(json!(true))
+            );
+        }
+        for (u, role) in [("AdminA", "admin"), ("AdminB", "admin"), ("ModA", "moderator")] {
+            assert!(matches!(
+                sessions.call(&owner, &req("adminStaffGrant", vec![json!(u), json!(role), json!("test")])).await,
+                Outcome::Result(_)
+            ));
+        }
+
+        let admin_a = Caller {
+            user: Some("AdminA".into()),
+            account: true,
+            connection: 2,
+            ip: "127.0.0.2".into(),
+            ..Caller::default()
+        };
+        let mod_a = Caller {
+            user: Some("ModA".into()),
+            account: true,
+            connection: 3,
+            ip: "127.0.0.3".into(),
+            ..Caller::default()
+        };
+        let player = Caller {
+            user: Some("Player".into()),
+            account: true,
+            connection: 4,
+            ip: "127.0.0.4".into(),
+            ..Caller::default()
+        };
+
+        assert_eq!(
+            sessions.call(&owner, &req("connectUser", vec![json!("Owner"), json!("password123")])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            sessions.call(&admin_a, &req("connectUser", vec![json!("AdminA"), json!("password123")])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            sessions.call(&player, &req("connectUser", vec![json!("Player"), json!("password123")])).await,
+            Outcome::Result(json!(true))
+        );
+        let owner_sid = sessions.online_sessions().into_iter().find(|s| s.user_name == "Owner").unwrap().session_id;
+        let player_sid = sessions.online_sessions().into_iter().find(|s| s.user_name == "Player").unwrap().session_id;
+
+        // Moderator cannot disconnect or mute owner or admin
+        assert!(matches!(
+            admin.call(&mod_a, &req("adminDisconnectUser", vec![json!(""), json!(owner_sid), json!("nope")])).await,
+            Outcome::Error { code: NOT_AUTHORIZED, .. }
+        ));
+        assert!(matches!(
+            admin.call(&mod_a, &req("adminMuteUser", vec![json!(""), json!("AdminA"), json!(10)])).await,
+            Outcome::Error { code: NOT_AUTHORIZED, .. }
+        ));
+
+        // Admin cannot lock/deactivate self, owner, or peer admin
+        assert!(matches!(
+            admin.call(&admin_a, &req("adminLockUser", vec![json!(""), json!("AdminA"), json!(10)])).await,
+            Outcome::Error { code: INVALID_PARAMS, .. }
+        ));
+        assert!(matches!(
+            admin.call(&admin_a, &req("adminActivateUser", vec![json!(""), json!("AdminA"), json!(false)])).await,
+            Outcome::Error { code: INVALID_PARAMS, .. }
+        ));
+        assert!(matches!(
+            admin.call(&admin_a, &req("adminToggleActivateUser", vec![json!(""), json!("AdminA")])).await,
+            Outcome::Error { code: INVALID_PARAMS, .. }
+        ));
+        assert!(matches!(
+            admin.call(&admin_a, &req("adminLockUser", vec![json!(""), json!("Owner"), json!(10)])).await,
+            Outcome::Error { code: NOT_AUTHORIZED, .. }
+        ));
+        assert!(matches!(
+            admin.call(&admin_a, &req("adminLockUser", vec![json!(""), json!("AdminB"), json!(10)])).await,
+            Outcome::Error { code: NOT_AUTHORIZED, .. }
+        ));
+
+        // Valid moderation actions succeed and record audit entries
+        assert_eq!(
+            admin.call(&mod_a, &req("adminMuteUser", vec![json!(""), json!("Player"), json!(999_999)])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            admin.call(&mod_a, &req("adminDisconnectUser", vec![json!(""), json!(player_sid), json!("bye")])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            admin.call(&admin_a, &req("adminLockUser", vec![json!(""), json!("Player"), json!(999_999)])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            admin.call(&admin_a, &req("adminActivateUser", vec![json!(""), json!("Player"), json!(false)])).await,
+            Outcome::Result(json!(true))
+        );
+        assert_eq!(
+            admin.call(&admin_a, &req("adminToggleActivateUser", vec![json!(""), json!("Player")])).await,
+            Outcome::Result(json!(true))
+        );
+
+        let Outcome::Result(audit) = sessions.call(&owner, &req("adminAudit", vec![])).await else {
+            panic!("expected audit list");
+        };
+        let actions: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();
+        for expected in ["user.mute", "user.disconnect", "user.lock", "user.deactivate", "user.activate"] {
+            assert!(actions.contains(&expected), "missing audit action {expected} in {actions:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn image_warm_rpcs_require_admin_and_save_schedule() {
+        let cfg = ServerConfig { accounts: true, owner: "Owner".into(), ..ServerConfig::default() };
+        let sessions = SessionManager::in_memory(cfg).await.unwrap();
+        let events = EventManager::new();
+        let lobby = LobbyManager::in_memory(sessions.clone(), events).await.unwrap();
+        let admin = AdminLiveManager::new(sessions.clone(), lobby);
+
+        let (tx_mod, _rx_mod) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_own, _rx_own) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx_own);
+        sessions.register_connection(2, "127.0.0.2", tx_mod);
+        let own = owner_caller();
+        for (u, e) in [("Owner", "owner@example.com"), ("ModUser", "mod@example.com")] {
+            assert_eq!(
+                sessions
+                    .call(&own, &req("authRegister", vec![json!(""), json!(u), json!("password123"), json!(e)]))
+                    .await,
+                Outcome::Result(json!(true))
+            );
+        }
+        assert!(matches!(
+            sessions
+                .call(&own, &req("adminStaffGrant", vec![json!("ModUser"), json!("moderator"), json!("test")]))
+                .await,
+            Outcome::Result(_)
+        ));
+        let mod_caller = Caller {
+            user: Some("ModUser".into()),
+            account: true,
+            connection: 2,
+            ip: "127.0.0.2".into(),
+            ..Caller::default()
+        };
+
+        // Moderator cannot access image warmer controls.
+        assert!(matches!(admin.call(&mod_caller, &req("adminImageWarmStatus", vec![])).await, Outcome::Error { .. }));
+        assert!(matches!(
+            admin.call(&mod_caller, &req("adminImageWarmSchedule", vec![json!(true)])).await,
+            Outcome::Error { .. }
+        ));
+
+        let Outcome::Result(status) = admin.call(&own, &req("adminImageWarmStatus", vec![])).await else {
+            panic!("expected status");
+        };
+        assert!(status.get("available").is_some());
+        let Outcome::Result(sched) = admin
+            .call(&own, &req("adminImageWarmSchedule", vec![json!(true), json!("all"), json!(["normal"]), json!(3.5)]))
+            .await
+        else {
+            panic!("expected schedule result");
+        };
+        assert_eq!(sched["nightly"], true);
+        assert_eq!(sched["scope"], "all");
+        assert_eq!(sched["rate"], 3.5);
     }
 }

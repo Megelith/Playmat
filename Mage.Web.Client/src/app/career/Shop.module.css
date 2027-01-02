@@ -116,11 +116,83 @@
   overflow: hidden;
 }
 
+.boutiqueArtBtn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: rgb(var(--void-rgb) / 0.35);
+  padding: var(--space-2);
+  overflow: hidden;
+  cursor: pointer;
+  color: inherit;
+  transition: border-color var(--dur-quick) linear, background-color var(--dur-quick) linear;
+}
+
+.boutiqueArtBtn:hover,
+.boutiqueArtBtn:focus-visible {
+  border-color: rgb(var(--brass-rgb) / 0.65);
+  background: rgb(var(--void-rgb) / 0.5);
+}
+
+.boutiqueArtBtn:focus-visible {
+  outline: 2px solid var(--ink-strong);
+  outline-offset: 2px;
+}
+
+.previewBadge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgb(var(--mat-rgb) / 0.85);
+  border: 1px solid rgb(var(--ink-rgb) / 0.22);
+  color: var(--ink-soft);
+  opacity: 0.72;
+  transition: opacity var(--dur-quick) linear, color var(--dur-quick) linear;
+}
+
+.boutiqueArtBtn:hover .previewBadge,
+.boutiqueArtBtn:focus-visible .previewBadge {
+  opacity: 1;
+  color: var(--ink-strong);
+}
+
+.previewSvgThumb {
+  width: 72px;
+  height: 46px;
+}
+
 .previewPlaymat {
+  display: grid;
+  place-items: center;
   width: 100%;
   height: 82px;
   border-radius: 6px;
   border: 1px solid rgb(var(--ink-rgb) / 0.16);
+  overflow: hidden;
+}
+
+.previewPlaymatEmblem {
+  height: 84%;
+  width: auto;
+  object-fit: contain;
+  opacity: 0.78;
+  mix-blend-mode: screen;
+}
+
+.previewPlaymatScene {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.92;
 }
 
 .previewSwatch {
@@ -167,8 +239,152 @@
 
 .boutiqueFoot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.previewBody {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.previewStage {
+  display: grid;
+  place-items: center;
+  min-height: 200px;
+  padding: var(--space-5);
+  border-radius: var(--radius-zone);
+  border: 1px solid rgb(var(--ink-rgb) / 0.14);
+  background: radial-gradient(circle at 50% 40%, rgb(var(--mat-rgb) / 0.75), rgb(var(--void-rgb) / 0.72));
+  overflow: hidden;
+}
+
+.previewStagePlaymat {
+  padding: var(--space-3);
+}
+
+.previewPlaymatLarge {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 320px;
+  border-radius: 10px;
+  border: 1px solid rgb(var(--ink-rgb) / 0.2);
+  overflow: hidden;
+  box-shadow: var(--shadow-placed);
+}
+
+.previewSleeveLarge {
+  display: block;
+  width: 176px;
+  filter: drop-shadow(0 14px 28px rgb(0 0 0 / 0.55));
+}
+
+.previewNameplate {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-3);
+  text-align: center;
+}
+
+.previewPlayerName {
+  color: var(--ink-strong);
+  font-family: var(--font-print);
+  font-size: var(--text-xl);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.previewCmdFrameLarge {
+  display: grid;
+  place-items: center;
+  width: 132px;
+  height: 184px;
+  border-radius: 12px;
+  background: rgb(var(--void-rgb) / 0.68);
+}
+
+.previewEmoteGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--space-3);
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.previewSticker {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: var(--space-3) var(--space-2);
+  border-radius: 10px;
+  border: 1px solid rgb(var(--ink-rgb) / 0.14);
+  background: rgb(var(--surface-rgb) / 0.72);
+  color: var(--ink-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-align: center;
+}
+
+.previewSvgLarge {
+  width: 220px;
+  height: 120px;
+}
+
+.previewMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.previewPill,
+.previewSalePill,
+.previewOwnedPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-family: var(--font-print);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--tracking-print);
+  text-transform: uppercase;
+}
+
+.previewPill {
+  border: 1px solid rgb(var(--ink-rgb) / 0.22);
+  color: var(--ink-soft);
+}
+
+.previewSalePill {
+  background: var(--brass);
+  color: #16181f;
+}
+
+.previewOwnedPill {
+  border: 1px solid rgb(var(--accent-rgb) / 0.45);
+  background: rgb(var(--accent-rgb) / 0.14);
+  color: var(--ink-strong);
+}
+
+.previewShort {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: var(--text-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boutiqueArtBtn,
+  .previewBadge {
+    transition: none;
+  }
 }
 
 .ownedLink {
@@ -565,5 +781,97 @@
 
   .slot > span:first-child {
     transition: none;
+  }
+}
+
+/* a phone: the counter and the shelf stack at their own heights and the page scrolls; squeezed into one screen they
+   were drawn over each other */
+@media (max-width: 640px), (max-height: 480px) and (max-width: 1000px) {
+  .shell,
+  .shop,
+  .boutique {
+    height: auto;
+  }
+
+  .shell,
+  .shop {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+
+  .shell {
+    padding-bottom: var(--space-5);
+  }
+
+  .tabs {
+    padding: 0;
+  }
+
+  .tab {
+    flex: 1 1 0;
+    justify-content: center;
+    min-width: 0;
+    min-height: 44px;
+    padding: 4px 8px;
+    font-size: var(--text-xs);
+    letter-spacing: 0;
+    line-height: 1.15;
+  }
+
+  .counter {
+    gap: var(--space-2);
+    padding: 0;
+  }
+
+  .display {
+    justify-self: stretch;
+    height: 190px;
+  }
+
+  .pitch {
+    gap: var(--space-2);
+  }
+
+  /* what a pack holds reads after the price and the button, so both show without scrolling */
+  .facts {
+    order: 1;
+  }
+
+  .setName {
+    font-size: var(--text-2xl);
+  }
+
+  .buy {
+    justify-content: center;
+    gap: var(--space-2);
+    margin-top: 0;
+  }
+
+  .buy > button {
+    max-width: 100%;
+    padding-inline: var(--space-4);
+    font-size: var(--text-xl);
+    letter-spacing: var(--tracking-print);
+  }
+
+  .shelfHead {
+    flex-wrap: wrap;
+  }
+
+  .shelfHead > label {
+    flex: 1 1 100%;
+  }
+
+  .boutique {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline: 0;
+    overflow: visible;
+  }
+}
+
+/* a phone held upright: one column that never outgrows the screen */
+@media (max-width: 640px) {
+  .counter {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

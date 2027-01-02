@@ -1,8 +1,8 @@
 import { Check, Crown, Sparkles, Swords, Users } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import type { CareerThgPair, CareerThgPartner } from '../../protocol/generated/views';
-import { isCommanderFormat } from '../../core/decks/formats';
+import { formatRules, isCommanderFormat } from '../../core/decks/formats';
 import { api } from '../connection';
 import { toWire } from '../decks/deckModel';
 import { registerMessages, useT } from '../i18n';
@@ -28,15 +28,15 @@ registerMessages(messages);
 export function CareerThgScreen() {
   const t = useT();
   const state = useCareerState();
-  const profile = state.data?.profile;
-  const thg = useThg(!!profile);
+  const enabled = state.data?.enabled === true;
+  const thg = useThg(enabled);
   const [chosen, setChosen] = useState<string | null>(null);
   const pairs = thg.data?.pairs ?? [];
   const partners = thg.data?.partners ?? [];
   const current = pairs.find((item) => item.id === chosen) ?? pairs.find((item) => !item.beaten) ?? pairs[0];
 
   if (state.isPending) return <p className={styles.note}>{t('career.loading')}</p>;
-  if (!profile) return <Navigate to="/career" replace />;
+  if (!enabled) return <Navigate to="/" replace />;
 
   return (
     <div className={styles.page}>
@@ -84,8 +84,16 @@ export function CareerThgScreen() {
   );
 }
 
+function enemyNamesOf(enemies: readonly unknown[] | undefined): string[] {
+  return (enemies ?? [])
+    .map((entry) => (typeof entry === 'string' ? entry : (entry as { name?: string } | null | undefined)?.name ?? ''))
+    .map((name) => name.trim())
+    .filter(Boolean);
+}
+
 function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonly CareerThgPartner[] }) {
   const t = useT();
+  const location = useLocation();
   const playing = usePlay((play) => play.phase !== 'idle');
   const meta = useMetaLibrary(true);
   const roster = useDeckRoster();
@@ -107,10 +115,17 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
   );
   const chosenPartner = matchingPartners.find((p) => p.id === partnerId) ?? matchingPartners[0];
 
+  const enemyNames = useMemo(() => enemyNamesOf(pair.enemies), [pair.enemies]);
+  const isCommanderDeck = (d: { format?: string; cardCount: number }) => isCommanderFormat(d.format) && d.cardCount >= 98;
   const personalDecks = useMemo(
-    () => roster.filter((d) => (pair.commander ? isCommanderFormat(d.format) && d.cardCount >= 98 : d.cardCount >= 40 && !isCommanderFormat(d.format))),
+    () => roster.filter((d) => (pair.commander ? isCommanderDeck(d) : d.cardCount >= 40 && !isCommanderFormat(d.format))),
     [roster, pair.commander],
   );
+  const hiddenPersonalCount = useMemo(
+    () => roster.filter((d) => (pair.commander ? d.cardCount >= 40 && !isCommanderFormat(d.format) : isCommanderDeck(d))).length,
+    [roster, pair.commander],
+  );
+  const modeDeckKind = t(pair.commander ? 'career.thg.commanderTag' : 'career.thg.constructedTag');
   const metaFormats = useMemo(
     () => (meta.data ?? []).filter((f) => (pair.commander ? f.id === 'commander' : f.id !== 'commander' && f.id !== 'limited')),
     [meta.data, pair.commander],
@@ -139,8 +154,8 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
             {pair.commander ? <Crown size={14} aria-hidden="true" /> : <Users size={14} aria-hidden="true" />}{' '}
             {t('career.thg.lifeSummary', { life: pair.teamLife ?? 30 })}
           </li>
-          {(pair.enemies?.length ?? 0) > 0 && (
-            <li>{t('career.thg.enemiesLabel')}: {pair.enemies!.join(' & ')}</li>
+          {enemyNames.length > 0 && (
+            <li>{t('career.thg.enemiesLabel')}: {enemyNames.join(' & ')}</li>
           )}
           {planeChase && <li><Sparkles size={14} aria-hidden="true" /> {t('career.planechase.active')}</li>}
         </ul>
@@ -148,30 +163,38 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
         <div className={styles.thgPartners}>
           <span className={styles.cardLabel}><Users size={13} aria-hidden="true" /> {t('career.thg.partnerLabel')}</span>
           <div className={styles.hordeList} role="radiogroup" aria-label={t('career.thg.partnerLabel')}>
-            {matchingPartners.map((partner) => (
-              <button
-                key={partner.id}
-                type="button"
-                role="radio"
-                aria-checked={chosenPartner?.id === partner.id}
-                className={[styles.hordeTile, chosenPartner?.id === partner.id ? styles.puzzleTileOn : ''].join(' ')}
-                onClick={() => setPartnerId(partner.id ?? '')}
-                data-nav
-              >
-                <b>{partner.name}</b>
-                <small>{partner.archetype}</small>
-              </button>
-            ))}
+            {matchingPartners.map((partner) => {
+              const selected = chosenPartner?.id === partner.id;
+              return (
+                <button
+                  key={partner.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={[styles.hordeTile, selected ? styles.puzzleTileOn : ''].join(' ')}
+                  onClick={() => setPartnerId(partner.id ?? '')}
+                  data-nav
+                >
+                  <b>{partner.name}</b>
+                  <small>{partner.archetype}</small>
+                  {selected && <Check size={16} className={styles.partnerCheck} aria-label={t('career.thg.partnerSelected')} />}
+                </button>
+              );
+            })}
           </div>
           {chosenPartner?.text && <p className={styles.small}>{chosenPartner.text}</p>}
         </div>
 
         <label className={styles.field}>
-          <span>{t('career.horde.deck')}</span>
+          <span>{t(pair.commander ? 'career.thg.deckCommander' : 'career.thg.deckConstructed')}</span>
           <select value={activeSel} onChange={(event) => setSelection(event.target.value)} disabled={!activeSel}>
             {personalDecks.length > 0 && (
               <optgroup label={t('career.horde.yourDecks')}>
-                {personalDecks.map((deck) => <option key={deck.id} value={`deck:${deck.id}`}>{deck.name}</option>)}
+                {personalDecks.map((deck) => (
+                  <option key={deck.id} value={`deck:${deck.id}`}>
+                    {deck.name} ({formatRules(deck.format).label})
+                  </option>
+                ))}
               </optgroup>
             )}
             {metaFormats.map((format) => (
@@ -180,6 +203,12 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
               </optgroup>
             ))}
           </select>
+          {personalDecks.length === 0 && roster.length > 0 && (
+            <small className={styles.small}>{t('career.thg.deckNoMatch', { kind: modeDeckKind })}</small>
+          )}
+          {personalDecks.length > 0 && hiddenPersonalCount > 0 && (
+            <small className={styles.small}>{t('career.thg.deckFilterHint', { kind: modeDeckKind, count: hiddenPersonalCount })}</small>
+          )}
         </label>
         <label className={styles.field}>
           <input type="checkbox" checked={planeChase} onChange={(event) => setPlaneChase(event.target.checked)} />{' '}
@@ -194,7 +223,7 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
       {versus && chosenPartner && (
         <Versus
           kicker={t('career.thg.title')}
-          opponent={{ name: pair.name ?? '', tagline: (pair.enemies ?? []).join(' & '), cover: pair.cover, boss: true }}
+          opponent={{ name: pair.name ?? '', tagline: enemyNames.join(' & '), cover: pair.cover, boss: true }}
           deck={{ name: `${deckName} + ${chosenPartner.name}` }}
           stakes={[
             t('career.thg.lifeSummary', { life: pair.teamLife ?? 30 }),
@@ -208,7 +237,7 @@ function PairDetail({ pair, partners }: { pair: CareerThgPair; partners: readonl
             }
             const file = activeSel.slice('meta:'.length);
             return api.careerThgPlay(pair.id ?? '', chosenPartner.id ?? '', file, null, planeChase);
-          })}
+          }, null, { back: location.pathname })}
           onClose={() => setVersus(false)}
         />
       )}

@@ -15,6 +15,7 @@ import {
 import { askedAttacker, defenderChoice, inRange } from '../../core/game/multiplayer';
 import { playerDungeon } from '../../core/game/dungeon';
 import { keepDefenders } from '../../core/game/combatStrikes';
+import { confirmsTarget, withPickedTarget } from '../../core/game/confirmTarget';
 import { parsePayment } from '../../core/game/payment';
 import { xLimit } from '../../core/game/announceX';
 import { applyHandOrder, reorderHandIds, sortHand } from '../../core/game/handOrder';
@@ -36,7 +37,7 @@ import { useT } from '../i18n';
 import { useEvents } from '../stores/events';
 import { useGames } from '../stores/games';
 import { usePlay } from '../stores/play';
-import { clampAiActionDelay, useAutomation, useSettings } from '../stores/settings';
+import { clampAiActionDelay, clampStackScale, useAutomation, useSettings } from '../stores/settings';
 import { useManaPaymentSettings } from './useManaPaymentSettings';
 import { progressionShown } from '../career/progressionEvents';
 import { notify } from '../stores/toasts';
@@ -77,10 +78,11 @@ import { Hand } from './Hand';
 import './matchMessages';
 import { useMatchUi } from './matchUi';
 import { isTriggerOrderPrompt } from '../../core/game/autoAnswer';
+import { isProliferate, proliferateMyTargets } from '../../core/game/autoChoice';
 import { promptSourceId } from '../../core/game/promptSource';
 import { abilityChooserSource } from '../../core/game/prompt';
 import { useGameCues } from './useGameCues';
-import { useWarmImages } from './useWarmImages';
+import { useInitialImagesReady, useWarmImages } from './useWarmImages';
 import { useAutoCrew } from './useAutoCrew';
 import { useAutoDamage } from './useAutoDamage';
 import { useAutoTargetPlayer, usePickIdentical, useSkipSingleChoice, useSmartPreselect } from './useAutoChoices';
@@ -90,10 +92,14 @@ import { defaultDefender } from '../../core/game/attackTarget';
 import { useAutoPay } from './useAutoPay';
 import { useBatchTarget } from './useBatchTarget';
 import { useAutoPass } from './useAutoPass';
+import { FAST_RESOLVE_THRESHOLD, topSameEffectRun } from '../../core/game/stackBatch';
 import { useBlockDrag } from './useBlockDrag';
 import { useAutoOrder } from './useAutoOrder';
+import { useBatchOrder } from './useBatchOrder';
 import { Vfx } from './Vfx';
+import { CommanderCastOverlay } from './CommanderCastOverlay';
 import { createTablePlayback } from './beats';
+import { CardOrderPicker } from './CardOrderPicker';
 import { CardPicker, ChoicePanel, DungeonViewer, GameOverOverlay, MulliganOverlay, StartingPlayerOverlay, ZoneViewer } from './Overlays';
 import { PermanentStack } from './PermanentStack';
 import { clothOf, clothStyle } from './playmats';
@@ -107,6 +113,8 @@ import { useCosmetics } from '../ui/cosmeticsCatalog';
 import { usePlayerLooks } from '../support/supportData';
 import { opponentSleeve, playerSleeve } from '../support/supportModel';
 import { PracticeTools } from './PracticeTools';
+import { isEditableEventTarget } from '../ui/keys';
+import { matchKeysBlocked } from './keyboard';
 import { QuestTracker } from './QuestTracker';
 import { AdviceDialog } from './AdviceDialog';
 import { GameReview } from '../review/GameReview';
@@ -185,7 +193,14 @@ export interface MatchStageProps {
 }
 
 export function MatchStage({ session, state, replayLog, onLeave }: MatchStageProps) {
-  const { view, interaction, playerId, mode, awaitingServer, prediction } = state;
+  const { view, playerId, mode, awaitingServer, prediction } = state;
+  // a target tapped but not confirmed yet, for the question it answers
+  const [picked, setPicked] = useState<{ prompt: unknown; id: string } | null>(null);
+  const pickedId = picked && picked.prompt === state.interaction.prompt ? picked.id : null;
+  const interaction = useMemo(
+    () => (pickedId ? withPickedTarget(state.interaction, view, pickedId) : state.interaction),
+    [state.interaction, view, pickedId],
+  );
   const revealedHands = useRevealedHands(view, mode !== 'replay');
   const reveals = useReveals(view, mode !== 'replay');
   const t = useT();
@@ -203,6 +218,9 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   const bigZoom = useSettings((settings) => settings.settings.bigZoom);
   const matchSize = useSettings((settings) => settings.settings.matchSize);
   const aiActionDelay = useSettings((settings) => settings.settings.aiActionDelay);
+  const fastResolveStack = useSettings((settings) => settings.settings.fastResolveStack);
+  const holdUnreactableStack = useSettings((settings) => settings.settings.holdUnreactableStack);
+  const stackScale = useSettings((settings) => settings.settings.stackScale);
   // the browser's zoom keys and a trackpad pinch step the match size: zoom alone cancels out (#147)
   useMatchZoomKeys(true);
   useEffect(() => {
@@ -211,11 +229,11 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   }, [session, mode, broadcastDelay]);
   useEffect(() => {
     // while the table is drawn, the server's views are shown at its pace: each waits for the last one's swings and
-    // hits, AI spell pacing when set, and the result for the final board (beats.ts). Replays step through frames of their own.
+    // hits, AI spell pacing when set, unreactable action holds when on, and the result for the final board (beats.ts). Replays step through frames of their own.
     if (mode === 'replay') return;
-    session.setStage(createTablePlayback({ aiDelayMs: clampAiActionDelay(aiActionDelay) * 1000 }));
+    session.setStage(createTablePlayback({ aiDelayMs: clampAiActionDelay(aiActionDelay) * 1000, fastResolveStack, holdUnreactableStack }));
     return () => session.setStage(null);
-  }, [session, mode, aiActionDelay]);
+  }, [session, mode, aiActionDelay, fastResolveStack, holdUnreactableStack]);
   const viewer = useMatchUi((ui) => ui.viewer);
   const openViewer = useMatchUi((ui) => ui.openViewer);
   const deckSleeves = useSleeves();
@@ -229,12 +247,14 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   const [passTurnAt, setPassTurnAt] = useState<{ gameId: string; turn: number } | null>(null);
   const passTurn = !!passTurnAt && passTurnAt.gameId === state.gameId && passTurnAt.turn === (view?.turn ?? 0) && !state.gameOver;
   // Server-side skip actions (F4/F5/F9/F10): tracked so pressing again, Full Control, F3, or clicking Cancel clears them.
-  const [skipAt, setSkipAt] = useState<{ gameId: string; action: PlayerAction; turn: number } | null>(null);
+  const [skipAt, setSkipAt] = useState<{ gameId: string; action: PlayerAction; turn: number; stackSize: number } | null>(null);
+  // Client-side fallback for fast batch resolution of contiguous identical effects on top of the stack.
+  const [fastRun, setFastRun] = useState<{ gameId: string; key: string; remainingIds: ReadonlySet<string>; lastStackSize: number } | null>(null);
   const stackSize = Object.keys(view?.stack ?? {}).length;
   const activeSkip: PlayerAction | null = (() => {
     if (!skipAt || skipAt.gameId !== state.gameId || state.gameOver) return null;
     const currentTurn = view?.turn ?? 0;
-    if (skipAt.action === 'PASS_PRIORITY_UNTIL_STACK_RESOLVED' && stackSize === 0) return null;
+    if (skipAt.action === 'PASS_PRIORITY_UNTIL_STACK_RESOLVED' && (stackSize === 0 || (stackSize > skipAt.stackSize && interaction.mode === 'priority'))) return null;
     if ((skipAt.action === 'PASS_PRIORITY_UNTIL_NEXT_TURN' || skipAt.action === 'PASS_PRIORITY_UNTIL_TURN_END_STEP') && currentTurn !== skipAt.turn) return null;
     if (skipAt.action === 'PASS_PRIORITY_UNTIL_TURN_END_STEP' && view?.step === 'END_TURN' && interaction.mode === 'priority') return null;
     if (skipAt.action === 'PASS_PRIORITY_UNTIL_MY_NEXT_TURN' && view?.activePlayerId === view?.myPlayerId && currentTurn > skipAt.turn) return null;
@@ -243,6 +263,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   const onCancelSkip = useCallback(() => {
     setSkipAt(null);
     setPassTurnAt(null);
+    setFastRun(null);
     void session.respond({ type: 'action', action: 'PASS_PRIORITY_CANCEL_ALL_ACTIONS' }).catch(() => undefined);
   }, [session]);
   const onPassTurn = useCallback((on: boolean) => {
@@ -262,6 +283,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     if (on) {
       setPassTurnAt(null);
       setSkipAt(null);
+      setFastRun(null);
       // Full control also cancels any active server-side skip (such as F9).
       void session.respond({ type: 'action', action: 'PASS_PRIORITY_CANCEL_ALL_ACTIONS' }).catch(() => undefined);
     }
@@ -373,6 +395,28 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     [spectating, mode, view, board.me?.player, hideHands],
   );
   const stack = useMemo(() => Object.values(view?.stack ?? {}), [view?.stack]);
+  const topStrictRun = useMemo(
+    () => (stack.length >= FAST_RESOLVE_THRESHOLD ? topSameEffectRun(view, true) : null),
+    [view, stack.length],
+  );
+  const fastRunValid = Boolean(
+    fastRun
+    && fastRun.gameId === state.gameId
+    && !state.gameOver
+    && fastResolveStack
+    && !fullControl
+    && !holding
+    && stackSize > 0
+    && stackSize <= fastRun.lastStackSize
+    && stack[0]?.id
+    && fastRun.remainingIds.has(stack[0].id),
+  );
+  if (fastRun && !fastRunValid) {
+    setFastRun(null);
+  } else if (fastRun && fastRunValid && stackSize < fastRun.lastStackSize) {
+    setFastRun({ ...fastRun, lastStackSize: stackSize });
+  }
+  const fastBatchPass = fastRunValid && interaction.mode === 'priority';
 
   // the declare-blockers prompt whose blocks were warned about, and why (a second press sends them anyway)
   const [blockWarned, setBlockWarned] = useState<{ prompt: unknown; text: string } | null>(null);
@@ -397,22 +441,40 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     }
     if (command.type === 'action' && (command.action === 'HOLD_PRIORITY' || command.action === 'UNHOLD_PRIORITY')) {
       setHolding(command.action === 'HOLD_PRIORITY');
+      if (command.action === 'HOLD_PRIORITY') setFastRun(null);
+    }
+    if (command.type === 'boolean' && !command.value && current.interaction.mode === 'priority' && fastResolveStack && !fullControl && !holding) {
+      const run = topSameEffectRun(current.view, true);
+      if (run && run.count >= FAST_RESOLVE_THRESHOLD) {
+        setFastRun({
+          gameId: state.gameId,
+          key: run.key,
+          remainingIds: new Set(run.ids),
+          lastStackSize: Object.keys(current.view?.stack ?? {}).length,
+        });
+      }
     }
     if (command.type === 'action') {
       if (command.action === 'PASS_PRIORITY_CANCEL_ALL_ACTIONS') {
         setSkipAt(null);
+        setFastRun(null);
       } else if (
         command.action === 'PASS_PRIORITY_UNTIL_MY_NEXT_TURN'
         || command.action === 'PASS_PRIORITY_UNTIL_NEXT_TURN'
         || command.action === 'PASS_PRIORITY_UNTIL_TURN_END_STEP'
         || command.action === 'PASS_PRIORITY_UNTIL_STACK_RESOLVED'
       ) {
-        setSkipAt({ gameId: state.gameId, action: command.action, turn: current.view?.turn ?? 0 });
+        setSkipAt({
+          gameId: state.gameId,
+          action: command.action,
+          turn: current.view?.turn ?? 0,
+          stackSize: Object.keys(current.view?.stack ?? {}).length,
+        });
         useSettings.getState().setFullControl(false);
       }
     }
     void session.respond(command).catch(() => undefined);
-  }, [session, state.gameId, t, blockWarned]);
+  }, [session, state.gameId, t, blockWarned, fastResolveStack, fullControl, holding]);
   const onResend = useCallback(() => void session.resend().catch(() => undefined), [session]);
   const onResync = useCallback(() => {
     void session.resync().then((resent) => {
@@ -468,7 +530,6 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     (player: PlayerView) => commanderDamageTo(player, commanders, nextCmdrMemory).map((hit) => ({ name: hit.commander.name, amount: hit.amount })),
     [commanders, nextCmdrMemory],
   );
-  useWarmImages(view);
   useAutoPay(session, state, actingBoard, autoPay && !fullControl && mode === 'play', {
     hybrid: automation.autoPayHybrid,
     anyColor: automation.autoPayAnyColor,
@@ -479,7 +540,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   useSkipSingleChoice(session, state, automation.skipSingleChoice && mode === 'play');
   useAutoDamage(session, state, mode === 'play' ? damageSplit : null, { plain: automation.autoAssignDamage, trample: automation.autoAssignTrample });
   // holding priority means the player wants every stop
-  const autoPassing = useAutoPass(session, state, !holding, passTurn && mode === 'play');
+  const autoPassing = useAutoPass(session, state, !holding, passTurn && mode === 'play', fastBatchPass);
   useGameCues(state, myId, !!autoPassing);
   useAutoOrder(session, state);
   // the players' own looks (servers with accounts), refreshed during the match so late uploads reach every seat
@@ -617,10 +678,13 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     if (interaction.mode === 'declareAttackers' && automation.attackPlayerByDefault && attackDrop.targets.size > 0) {
       return { ...interaction, headline: `${interaction.headline}. Drag one onto a planeswalker or battle to attack it` };
     }
+    if (interaction.mode === 'priority' && interaction.mainButton?.label === 'Resolve' && fastResolveStack && !fullControl && !holding && topStrictRun && topStrictRun.count >= FAST_RESOLVE_THRESHOLD) {
+      return { ...interaction, mainButton: { ...interaction.mainButton, label: `Resolve ×${topStrictRun.count}` } };
+    }
     if (interaction.mode !== 'target' || !/attacker to block/i.test(prompt?.text ?? '') || !lastBlocker) return interaction;
     const blocker = board.me?.front.flatMap((group) => group.members).find((card) => card.id === lastBlocker);
     return blocker ? { ...interaction, headline: `Which attacker does ${blocker.name} block?` } : interaction;
-  }, [interaction, prompt, board.me, lastBlocker, damageSplit, payment, automation.attackPlayerByDefault, attackDrop.targets, view?.stack]);
+  }, [interaction, prompt, board.me, lastBlocker, damageSplit, payment, automation.attackPlayerByDefault, attackDrop.targets, view?.stack, fastResolveStack, fullControl, holding, topStrictRun]);
   const pregame = !view?.step;
   const handIds = useMemo(() => new Set(hand.map((card) => card.id!)), [hand]);
   // the server names the pre-game choices (who starts, the London mulligan's bottom cards); older servers are recognized
@@ -661,6 +725,31 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   const showMixedPicker = mixedPromptKey !== null && mixedPickerKey === mixedPromptKey && mixedOffBoard.length > 0 && !awaitingServer;
   const activePickerCards = pickerCards ?? (showMixedPicker ? mixedOffBoard : null);
   const canAct = mode === 'play' && !state.gameOver;
+  const proliferatePrompt = canAct && interaction.mode === 'target' && !activePickerCards && isProliferate(prompt);
+  const proliferateMine = useMemo(
+    () => (proliferatePrompt ? proliferateMyTargets(prompt, view, myId) : []),
+    [proliferatePrompt, prompt, view, myId],
+  );
+  const batchOrder = useBatchOrder(session, state, activePickerCards, canAct);
+  const onTriggerOrderCommand = useCallback((command: Command) => {
+    batchOrder.cancel();
+    onCommand(command);
+  }, [batchOrder, onCommand]);
+  const confirmTargets = useSettings((settings) => settings.settings.confirmTargets) && canAct && !activePickerCards && !pregamePick;
+  // a tap on the table: a target waits for Confirm, and a second tap lets it go
+  const onTableClick = useCallback((id: string) => {
+    const { interaction: asked, view: current, awaitingServer: busy } = session.getState();
+    if (!confirmTargets || busy || !confirmsTarget(asked, current, id)) {
+      onClick(id);
+      return;
+    }
+    setPicked((now) => (now?.prompt === asked.prompt && now.id === id ? null : { prompt: asked.prompt, id }));
+  }, [session, confirmTargets, onClick]);
+  // one more from a stack of identical permanents is a tap like any other; several at once are meant
+  const onStackSelect = useCallback(
+    (ids: readonly string[]) => (ids.length === 1 ? onTableClick(ids[0]) : onBatchSelect(ids)),
+    [onTableClick, onBatchSelect],
+  );
   // several opponents: the server asks what each attacker attacks
   const defenders = useMemo(() => (canAct && !awaitingServer ? defenderChoice(prompt, view) : null), [canAct, awaitingServer, prompt, view]);
   const attackerName = useMemo(() => {
@@ -687,8 +776,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
   const peeking = !!prompt && peekingPrompt === prompt;
   const setPeeking = useCallback((next: boolean) => setPeekingPrompt(next ? prompt : null), [prompt]);
   // one decision, one set of controls: an overlay owns the choice while it's open
-  const overlayOpen = (interaction.mode === 'mulligan' || choosingStarter || !!activePickerCards || interaction.mode === 'panel') && !awaitingServer;
-  const handHidden = (interaction.mode === 'mulligan' || choosingStarter || (!!activePickerCards && !peeking)) && !awaitingServer;
+  const overlayOpen = (interaction.mode === 'mulligan' || choosingStarter || !!activePickerCards || interaction.mode === 'panel') && !awaitingServer && !batchOrder.draining;
+  const handHidden = (interaction.mode === 'mulligan' || choosingStarter || (!!activePickerCards && !peeking)) && (!awaitingServer || batchOrder.draining);
   // a choice among cards in hand (discard, reveal...): eligible cards take the decision edge
   const choosingInHand = interaction.mode === 'target' && !activePickerCards && [...clickable].some((id) => handIds.has(id));
   const opponentIds = useMemo(() => board.opponents.map((opponent) => opponent.player.playerId!), [board.opponents]);
@@ -735,6 +824,12 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
     const lands = pairsOf(landKey);
     return lands.size > 0 ? (playerId: string) => lands.get(playerId) : null;
   }, [landKey]);
+  const playerTokenChoices = useMemo(
+    () => (JSON.parse(tokenKey) as [string, TokenChoices | null][]).map(([, choices]) => choices).filter((choices): choices is TokenChoices => !!choices),
+    [tokenKey],
+  );
+  useWarmImages(view, { tokenArtOf, landStyleOf, playerTokenChoices });
+  const imagesReady = useInitialImagesReady(view, 1200, { tokenArtOf, landStyleOf });
   // card styles (capsule machines): each player's worn paintings, keyed by text like the land styles
   const cardStylesSetting = useSettings((state) => state.settings.cardStyles);
   const styleKey = JSON.stringify(seated.map((one) => [
@@ -806,7 +901,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
             : undefined;
         const myDropTargets = interaction.mode === 'declareAttackers' ? attackDrop.targets : undefined;
         return (
-          <div className={styles.layout} style={{ ['--seam' as string]: `${layout.seam}px`, ['--hand-raise' as string]: `${layout.handRaise}px` }}>
+          <div className={styles.layout} translate="no" data-phone={layout.actionRow > 0 ? '' : undefined} data-warming={imagesReady ? undefined : ''} style={{ ['--seam' as string]: `${layout.seam}px`, ['--hand-raise' as string]: `${layout.handRaise}px` }}>
             {/* an opponent's own cloth dyes their half of the table (B295); several opponents dye their columns */}
             {theirCloths.map((cloth, index) => {
               const opponent = board.opponents[index];
@@ -864,8 +959,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                   targeting={targeting}
                   blocking={blocking}
                   spreadStacks={unstackForCombat}
-                  onClick={onClick}
-                  onBatchSelect={onBatchSelect}
+                  onClick={onTableClick}
+                  onBatchSelect={onStackSelect}
                   pending={pending}
                   deciding={!!opponent.player.hasPriority && interaction.mode === 'waiting'}
                   layout={layout}
@@ -875,6 +970,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                   commanderDamage={damageTaken(opponent.player)}
                   commanderDamageExpanded={cmdrExpanded}
                   outOfRange={!inRange(view, myId, opponent.player.playerId!)}
+                  isPartner={isTeammate(board.me?.player, opponent.player)}
                 />
               );
             })}
@@ -898,8 +994,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 blocking={blocking}
                 targeting={targeting}
                 spreadStacks={unstackForCombat}
-                onClick={onClick}
-                onBatchSelect={onBatchSelect}
+                onClick={onTableClick}
+                onBatchSelect={onStackSelect}
                 pending={pending}
                 onBlockDrop={myBlockDrop}
                 dropTargets={myDropTargets}
@@ -917,8 +1013,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                   blocking={blocking}
                   targeting={targeting}
                   spreadStacks={unstackForCombat}
-                  onClick={onClick}
-                  onBatchSelect={onBatchSelect}
+                  onClick={onTableClick}
+                  onBatchSelect={onStackSelect}
                   pending={pending}
                   onBlockDrop={myBlockDrop}
                   dropTargets={myDropTargets}
@@ -935,7 +1031,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                     targetable={clickable.has(board.me.player.playerId!)}
                     selected={interaction.selected.has(board.me.player.playerId!)}
                     deciding={canAct && interaction.mode !== 'waiting'}
-                    onClick={() => onClick(board.me!.player.playerId!)}
+                    onClick={() => onTableClick(board.me!.player.playerId!)}
                     toPay={canAct && !awaitingServer ? payment?.cost : null}
                     payable={canAct ? clickable : undefined}
                     onPay={onClick}
@@ -963,7 +1059,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                     isMe={board.me.isMe}
                     commanders={myId ? commanders.get(myId) : undefined}
                     clickable={canAct ? clickable : undefined}
-                    onCast={onClick}
+                    onCast={onTableClick}
                     inHand={offZoneInHand}
                     commandFrame={myLook?.commandFrame}
                   />
@@ -972,7 +1068,7 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
             )}
 
             <Reveals groups={reveals} myPlayerId={myId} opponentIds={opponentIds} autoDismiss={autoDismissReveals} />
-            <StackZone items={stack} view={view} clickable={clickable} selected={interaction.selected} sleeveOf={sleeveOf} onClick={onClick} originOf={originOf} />
+            <StackZone items={stack} view={view} scale={clampStackScale(stackScale)} clickable={clickable} selected={interaction.selected} sleeveOf={sleeveOf} onClick={onTableClick} originOf={originOf} aside={interaction.mode === 'target' || damageSplit ? layout.stackAside : null} />
             <PhaseLadder
               step={view?.step}
               myTurn={!spectating && !!myId && view?.activePlayerId === myId}
@@ -994,6 +1090,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 playLine={0}
                 libraryOrigin={`library:${board.me.player.playerId}`}
                 cardWidth={layout.handCard}
+                minSpread={layout.handMinSpread}
+                lean={layout.handLean}
               />
             )}
             {board.me && !handHidden && mode === 'play' && (
@@ -1014,12 +1112,14 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 selected={interaction.selected}
                 pending={pending}
                 sleeve={sleeves.mine}
-                onPlay={onClick}
+                onPlay={onTableClick}
                 onReorder={showingControlledHand ? undefined : onReorderHand}
                 reorderCount={hand.length}
                 playLine={layout.playLine}
                 libraryOrigin={`library:${board.me.player.playerId}`}
                 cardWidth={layout.handCard}
+                minSpread={layout.handMinSpread}
+                lean={layout.handLean}
                 // wide: the fan keeps clear of your seat (it grows sideways with counters) and of the decision corner
                 clearLeft={layout.tall || !plateRight ? 0 : plateRight + HAND_SEAT_GAP + (emotes ? EMOTE_BUTTON_ROOM : 0)}
                 clearRight={layout.handClearRight}
@@ -1039,9 +1139,24 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 extra={
                   prompt?.kind === 'ask'
                     ? <AlwaysAnswerMenu gameId={state.gameId} prompt={prompt} onCommand={onCommand} />
-                    : canAct && interaction.mode === 'target' && !activePickerCards && mixedOffBoard.length > 0
-                      ? <Button variant="print" size="md" onClick={() => setMixedPickerKey(mixedPromptKey)}>{`Exile / graveyard (${mixedOffBoard.length})`}</Button>
-                      : undefined
+                    : proliferatePrompt && (proliferateMine.length > 0 || interaction.selected.size > 0)
+                      ? (
+                        <>
+                          {proliferateMine.length > 0 && (
+                            <Button variant="print" size="md" onClick={() => onBatchSelect(proliferateMine)}>
+                              {`All mine (${proliferateMine.length})`}
+                            </Button>
+                          )}
+                          {interaction.selected.size > 0 && (
+                            <Button variant="quiet" size="md" onClick={() => onBatchSelect([...interaction.selected])}>
+                              {`Clear (${interaction.selected.size})`}
+                            </Button>
+                          )}
+                        </>
+                      )
+                      : canAct && interaction.mode === 'target' && !activePickerCards && mixedOffBoard.length > 0
+                        ? <Button variant="print" size="md" onClick={() => setMixedPickerKey(mixedPromptKey)}>{`Exile / graveyard (${mixedOffBoard.length})`}</Button>
+                        : undefined
                 }
                 fullControl={fullControl}
                 onFullControl={onFullControl}
@@ -1078,7 +1193,13 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
               />
             )}
             {defenders && (attackDrop.manualDefender || !(automation.attackPlayerByDefault && defaultDefender(defenders))) && <DefenderPicker attacker={attackerName} options={defenders} onPick={onClick} />}
-            <Vfx view={view} myPlayerId={myId} sparks={sparks} />
+            <Vfx
+              view={view}
+              myPlayerId={myId}
+              sparks={sparks}
+              sleeveOf={(id) => (id === myId ? sleeves.mine : theirSleeves.get(id) ?? sleeves.theirs)}
+            />
+            <CommanderCastOverlay view={view} myPlayerId={myId} lookOf={lookOf} />
             <Arrows sourceId={arrowSource} targetIds={arrowTargets} live={choosingTargets} attacks={attacks} leads={leads} tints={arrowTint} defenderColors={defenderColors} />
             <PlaneBanner view={view} playable={clickable} canAct={canAct && !awaitingServer} onRoll={onClick} />
             <SchemeBanner />
@@ -1108,6 +1229,13 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
               canConcede={canAct}
               onConcede={() => onCommand({ type: 'action', action: 'CONCEDE' })}
               onLeave={leave}
+              escapeBlocked={
+                overlayOpen
+                || Boolean(state.gameOver)
+                || Boolean(shownDungeon)
+                || reviewing
+                || (canAct && (!awaitingServer || interaction.mode === 'payMana') && interaction.secondaryButtons.some((button) => button.label === 'Cancel'))
+              }
               rollback={canAct && !!view?.rollbackTurnsAllowed && (view?.turn ?? 0) > 0
                 ? { ready: interaction.mode === 'priority' && !awaitingServer, request: () => onCommand({ type: 'action', action: 'ROLLBACK_TURNS', data: 0 }) }
                 : null}
@@ -1123,17 +1251,30 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 onChoose={onClick}
               />
             )}
-            {activePickerCards && !awaitingServer && (
-              <CardPicker
-                title={choosingFromHand ? 'Put cards on the bottom' : 'Choose cards'}
-                cards={activePickerCards}
-                interaction={interaction}
-                sleeve={sleeves.mine}
-                footer={prompt ? <TriggerOrderOptions gameId={state.gameId} prompt={prompt} onCommand={onCommand} /> : undefined}
-                peeking={showMixedPicker ? false : peeking}
-                onPeekChange={showMixedPicker ? (next) => { if (next) setMixedPickerKey(null); } : setPeeking}
-                onCommand={onCommand}
-              />
+            {activePickerCards && !awaitingServer && !batchOrder.draining && (
+              batchOrder.spec ? (
+                <CardOrderPicker
+                  spec={batchOrder.spec}
+                  cards={activePickerCards}
+                  sleeve={sleeves.mine}
+                  headline={interaction.headline}
+                  footer={prompt ? <TriggerOrderOptions gameId={state.gameId} prompt={prompt} onCommand={onTriggerOrderCommand} /> : undefined}
+                  peeking={showMixedPicker ? false : peeking}
+                  onPeekChange={showMixedPicker ? (next) => { if (next) setMixedPickerKey(null); } : setPeeking}
+                  onConfirm={batchOrder.submit}
+                />
+              ) : (
+                <CardPicker
+                  title={choosingFromHand ? 'Put cards on the bottom' : 'Choose cards'}
+                  cards={activePickerCards}
+                  interaction={interaction}
+                  sleeve={sleeves.mine}
+                  footer={prompt ? <TriggerOrderOptions gameId={state.gameId} prompt={prompt} onCommand={onTriggerOrderCommand} /> : undefined}
+                  peeking={showMixedPicker ? false : peeking}
+                  onPeekChange={showMixedPicker ? (next) => { if (next) setMixedPickerKey(null); } : setPeeking}
+                  onCommand={onCommand}
+                />
+              )
             )}
             {interaction.mode === 'panel' && prompt && !awaitingServer && (
               <ChoicePanel
@@ -1147,6 +1288,8 @@ export function MatchStage({ session, state, replayLog, onLeave }: MatchStagePro
                 dungeon={myDungeon}
                 revealedCards={panelCards}
                 sleeve={sleeves.theirs}
+                view={view}
+                myPlayerId={myId}
                 peeking={peeking}
                 onPeekChange={setPeeking}
                 onCommand={onCommand}
@@ -1604,7 +1747,22 @@ function Row({ groups, left, width, top, ideal, min, forward, label, splitWalker
 }
 
 /** An opponent's half: their rows mirrored above the seam, their seat, piles and hidden hand. */
-function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revealed, deciding, layout, frontPlace, hideFront, commanders, commanderDamage, commanderDamageExpanded, outOfRange, look, ...row }: RowProps & {
+function isTeammate(me: PlayerView | undefined, other: PlayerView): boolean {
+  if (!me || me.playerId === other.playerId) return false;
+  const otherMeta = other as PlayerView & { isAlly?: boolean; team?: number };
+  const meMeta = me as PlayerView & { team?: number };
+  if (typeof otherMeta.isAlly === 'boolean') return otherMeta.isAlly;
+  if (typeof meMeta.team === 'number' && typeof otherMeta.team === 'number') return meMeta.team === otherMeta.team;
+  // Fallback for 2HG servers that omit team/isAlly on PlayerView.
+  for (const obj of me.commandList ?? []) {
+    const match = /^Two[- ]Headed Giant \((.+)\)$/i.exec((obj as CardView).name ?? '');
+    if (match && other.name && match[1].trim().toLowerCase() === other.name.trim().toLowerCase()) return true;
+  }
+  return false;
+}
+
+function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revealed, deciding, layout, frontPlace, hideFront, commanders, commanderDamage, commanderDamageExpanded, outOfRange, isPartner, look, ...row }: RowProps & {
+
   layout: MatchLayout;
   look: PlayerLook | undefined;
   board: PlayerBoard;
@@ -1622,7 +1780,9 @@ function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revea
   commanderDamage: readonly { name: string; amount: number }[];
   commanderDamageExpanded?: boolean;
   outOfRange: boolean;
+  isPartner: boolean;
 }) {
+  const t = useT();
   const place = fieldSlot ? layout.them(fieldSlot.index, fieldSlot.count) : null;
   const player = board.player;
   const setHoveredDefender = useMatchUi((state) => state.setHoveredDefender);
@@ -1651,6 +1811,7 @@ function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revea
             commanderDamageExpanded={commanderDamageExpanded}
             onHoverChange={count > 1 ? onHoverDefender : undefined}
             outOfRange={outOfRange}
+            isPartner={isPartner}
             look={look}
           />
           {look?.pet && count === 1 && (
@@ -1672,13 +1833,13 @@ function OpponentSide({ board, index, count, fieldSlot, sleeve, handCount, revea
       )}
       {place && fieldSlot && fieldSlot.count > 1 && !layout.tall && (
         <span
-          className={[styles.seatName, player.isActive ? styles.seatNameActive : ''].join(' ')}
+          className={[styles.seatName, isPartner ? styles.seatNamePartner : '', player.isActive ? styles.seatNameActive : ''].join(' ')}
           style={{ left: place.left + 8, top: Math.max(10, place.backTop - 38), maxWidth: place.width - 16 }}
           onPointerEnter={() => setHoveredDefender(player.playerId ?? null)}
           onPointerLeave={() => setHoveredDefender(null)}
           aria-hidden="true"
         >
-          {player.name}
+          {player.name}{isPartner ? ` · ${t('match.plate.partner')}` : ''}
         </span>
       )}
       {fieldSlot && (
@@ -1809,7 +1970,7 @@ function CombatControls({ gameId, canCombatLineup }: { gameId: string; canCombat
   );
 }
 
-function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo, careerAssists, vsAi, onSaved, canConcede, onConcede, onLeave, rollback }: {
+function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo, careerAssists, vsAi, onSaved, canConcede, onConcede, onLeave, escapeBlocked = false, rollback }: {
   gameId: string;
   currentTurn?: number;
   /** Commander games: toggle commander damage chips across every seat */
@@ -1828,11 +1989,15 @@ function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo
   canConcede: boolean;
   onConcede(): void;
   onLeave(): void;
+  /** an overlay, game log, or cancelable prompt owns Escape right now */
+  escapeBlocked?: boolean;
   rollback: RollbackOption | null;
 }) {
   // conceding gives up this game; leaving a game in progress gives up the whole match
   const [confirming, setConfirming] = useState<keyof typeof CONFIRM | null>(null);
   const t = useT();
+  const sound = useSettings((state) => state.settings.sound);
+  const updateSettings = useSettings((state) => state.update);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const { settingsOpen, setSettingsOpen } = useShellUi();
   const [practiceOpen, setPracticeOpen] = useState(false);
@@ -1841,6 +2006,25 @@ function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo
   const [menuOpen, setMenuOpen] = useState(false);
   const copy = confirming ? CONFIRM[confirming] : null;
   const assists = useSoloAssists(gameId, careerAssists).data;
+
+  // Bubble phase so capture-phase Escape handlers (GameLog, ActionCluster, Overlays, Radix dialogs) always win first.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.repeat || event.isComposing) return;
+      if (isEditableEventTarget(event.target) || menuOpen || escapeBlocked || matchKeysBlocked()) return;
+      event.preventDefault();
+      setMenuOpen(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [menuOpen, escapeBlocked]);
+
+  const run = (action: () => void) => {
+    setMenuOpen(false);
+    action();
+  };
+  const hasTools = Boolean(practice || (careerAssists && (assists?.hints || assists?.takeBack)) || solo || rollback);
+
   async function soloAction(choice: 'fork' | 'save' | 'takeBack') {
     try {
       if (choice === 'takeBack') {
@@ -1860,62 +2044,105 @@ function GameMenu({ gameId, currentTurn, commanderToggle, quests, practice, solo
   }
   return (
     <div className={styles.menu}>
-      <DropdownMenu.Root open={menuOpen} onOpenChange={setMenuOpen}>
-        <DropdownMenu.Trigger className={styles.menuButton} aria-label="Game menu">
-          <Menu size={24} />
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content className={styles.menuContent} align="end" sideOffset={8}>
-            {quests && <QuestTracker gameId={gameId} open={menuOpen} />}
+      <button
+        type="button"
+        className={styles.menuButton}
+        aria-label="Game menu"
+        aria-haspopup="dialog"
+        aria-expanded={menuOpen}
+        title="Match menu (Esc)"
+        onClick={() => setMenuOpen(true)}
+      >
+        <Menu size={24} />
+      </button>
+      <Dialog open={menuOpen} onOpenChange={setMenuOpen} title={t('match.menu.title')} width="sm">
+        <div className={styles.pauseMenu}>
+          <Button variant="decision" size="lg" className={styles.pauseResume} onClick={() => setMenuOpen(false)}>
+            {t('match.menu.resume')}
+          </Button>
+          {quests && <QuestTracker gameId={gameId} open={menuOpen} />}
+          <div className={styles.pauseGroup}>
+            <button type="button" className={styles.pauseAction} onClick={() => run(() => setSettingsOpen(true))}>
+              Settings
+            </button>
+            <button type="button" className={styles.pauseAction} onClick={() => run(() => setShortcutsOpen(true))}>
+              {t('match.shortcuts.title')}
+            </button>
+            <button type="button" className={styles.pauseAction} onClick={() => updateSettings({ sound: !sound })}>
+              {t(sound ? 'match.menu.soundOn' : 'match.menu.soundOff')}
+            </button>
             {commanderToggle && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={commanderToggle.toggle}>
+              <button type="button" className={styles.pauseAction} onClick={() => run(commanderToggle.toggle)}>
                 {t(commanderToggle.shown ? 'match.menu.commanderDamageHide' : 'match.menu.commanderDamageShow')}
-              </DropdownMenu.Item>
+              </button>
             )}
-            <DropdownMenu.Item className={styles.menuItem} onSelect={() => setSettingsOpen(true)}>Settings</DropdownMenu.Item>
-            <DropdownMenu.Item className={styles.menuItem} onSelect={() => setShortcutsOpen(true)}>{t('match.shortcuts.title')}</DropdownMenu.Item>
-            {practice && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setPracticeOpen(true)}>Practice tools</DropdownMenu.Item>
-            )}
-            {practice && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setAdviceOpen(true)}>Ask the AI</DropdownMenu.Item>
-            )}
-            {careerAssists && assists?.hints && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setAdviceOpen(true)}>
-                Ask for a hint ({assists.hintsLeft ?? 0} left)
-              </DropdownMenu.Item>
-            )}
-            {careerAssists && assists?.takeBack && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setConfirming('takeBack')}>Take back this turn</DropdownMenu.Item>
-            )}
-            {solo && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setConfirming('fork')}>Try this turn again</DropdownMenu.Item>
-            )}
-            {solo && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setWhatIfOpen(true)}>Play an earlier turn…</DropdownMenu.Item>
-            )}
-            {solo && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setConfirming('save')}>Save and leave</DropdownMenu.Item>
-            )}
-            {rollback && (
-              <DropdownMenu.Item
-                className={styles.menuItem}
-                disabled={!rollback.ready}
-                title={rollback.ready ? undefined : 'Available while you have priority'}
-                onSelect={() => setConfirming(vsAi ? 'rollbackAi' : 'rollback')}
-              >
-                {vsAi ? 'Take back this turn' : 'Request rollback to start of turn'}
-              </DropdownMenu.Item>
-            )}
+          </div>
+          {hasTools && (
+            <>
+              <hr className={styles.pauseDivider} />
+              <div className={styles.pauseGroup}>
+                {practice && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setPracticeOpen(true))}>
+                    Practice tools
+                  </button>
+                )}
+                {practice && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setAdviceOpen(true))}>
+                    Ask the AI
+                  </button>
+                )}
+                {careerAssists && assists?.hints && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setAdviceOpen(true))}>
+                    Ask for a hint ({assists.hintsLeft ?? 0} left)
+                  </button>
+                )}
+                {careerAssists && assists?.takeBack && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setConfirming('takeBack'))}>
+                    Take back this turn
+                  </button>
+                )}
+                {solo && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setConfirming('fork'))}>
+                    Try this turn again
+                  </button>
+                )}
+                {solo && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setWhatIfOpen(true))}>
+                    Play an earlier turn…
+                  </button>
+                )}
+                {solo && (
+                  <button type="button" className={styles.pauseAction} onClick={() => run(() => setConfirming('save'))}>
+                    Save and leave
+                  </button>
+                )}
+                {rollback && (
+                  <button
+                    type="button"
+                    className={styles.pauseAction}
+                    disabled={!rollback.ready}
+                    title={rollback.ready ? undefined : 'Available while you have priority'}
+                    onClick={() => run(() => setConfirming(vsAi ? 'rollbackAi' : 'rollback'))}
+                  >
+                    {vsAi ? 'Take back this turn' : 'Request rollback to start of turn'}
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+          <hr className={styles.pauseDivider} />
+          <div className={styles.pauseGroup}>
             {canConcede && (
-              <DropdownMenu.Item className={styles.menuItem} onSelect={() => setConfirming('concede')}>Concede</DropdownMenu.Item>
+              <button type="button" className={[styles.pauseAction, styles.pauseDanger].join(' ')} onClick={() => run(() => setConfirming('concede'))}>
+                Concede
+              </button>
             )}
-            <DropdownMenu.Item className={styles.menuItem} onSelect={() => (canConcede ? setConfirming('leave') : onLeave())}>
+            <button type="button" className={styles.pauseAction} onClick={() => run(() => (canConcede ? setConfirming('leave') : onLeave()))}>
               Leave the game
-            </DropdownMenu.Item>
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
+            </button>
+          </div>
+        </div>
+      </Dialog>
       <KeyboardShortcuts open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
       {practice && <PracticeTools gameId={gameId} open={practiceOpen} onOpenChange={setPracticeOpen} />}

@@ -12,9 +12,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::Row;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use tracing::{info, warn};
 
 /// One AI seat in a simulated batch or tournament game.
 #[derive(Clone, Debug)]
@@ -68,6 +69,12 @@ const MAX_BATCH_TURNS: i64 = 60;
 const MAX_BATCH_SEATS: usize = 6;
 const MAX_OPEN_BATCH_JOBS: i64 = 3;
 const MAX_KEPT_CLOSEST: usize = 5;
+/// A player's newest games whose turns are kept to be played again, and for how long (`SoloGames.LINES_PER_USER`,
+/// `LINE_RETENTION_MS`)
+const LINES_PER_USER: i64 = 5;
+const LINE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// How often recording a turn also removes old ones
+const PRUNE_EVERY_MS: i64 = 60 * 60 * 1000;
 const COMMANDER_POD: &str = "Commander Free For All";
 
 const COMPANION_CARDS: &[&str] = &[
@@ -88,7 +95,11 @@ fn expand_deck_section(deck: Option<&Value>, field: &str) -> Vec<String> {
     let Some(arr) = deck.and_then(|d| d.get(field)).and_then(Value::as_array) else {
         return out;
     };
+    let cap = crate::validate::MAX_CARDS_PER_DECK;
     for entry in arr {
+        if out.len() >= cap {
+            break;
+        }
         if let Some(name) = entry.as_str() {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
@@ -107,6 +118,9 @@ fn expand_deck_section(deck: Option<&Value>, field: &str) -> Vec<String> {
             let amount =
                 obj.get("amount").or_else(|| obj.get("count")).and_then(Value::as_i64).unwrap_or(1).clamp(0, 100);
             for _ in 0..amount {
+                if out.len() >= cap {
+                    break;
+                }
                 out.push(name.to_string());
             }
         }
@@ -240,6 +254,8 @@ const SOLO_SCHEMA: &[&str] = &[
      `name` VARCHAR, `format` VARCHAR, `turn` INTEGER, `updatedAt` BIGINT, `data` TEXT)",
     "CREATE TABLE IF NOT EXISTS `solo_turns` (`gameId` VARCHAR, `turn` INTEGER, `user` VARCHAR COLLATE NOCASE, \
      `activePlayer` VARCHAR, `line` TEXT, `createdAt` BIGINT, PRIMARY KEY(`gameId`, `turn`))",
+    // finds each player's games without reading the lines
+    "CREATE INDEX IF NOT EXISTS `solo_turns_games` ON `solo_turns` (`user`, `gameId`, `createdAt`)",
     "CREATE TABLE IF NOT EXISTS `solo_jobs` (`id` VARCHAR PRIMARY KEY, `user` VARCHAR COLLATE NOCASE, \
      `kind` VARCHAR, `status` VARCHAR, `total` INTEGER, `done` INTEGER, `winsA` INTEGER, `winsB` INTEGER, \
      `draws` INTEGER, `seed` BIGINT, `spec` TEXT, `results` TEXT, `createdAt` BIGINT, `updatedAt` BIGINT)",
@@ -256,6 +272,11 @@ const SOLO_SCHEMA: &[&str] = &[
      `updatedAt` BIGINT, PRIMARY KEY(`user`, `key`))",
     "CREATE TABLE IF NOT EXISTS `content_packs` (`id` VARCHAR PRIMARY KEY, `name` VARCHAR, `version` VARCHAR, \
      `loaded` INTEGER DEFAULT 1, `problems` TEXT, `uploadedAt` BIGINT)",
+    "CREATE TABLE IF NOT EXISTS `mined_puzzles` (`id` TEXT PRIMARY KEY, `created` INTEGER NOT NULL, \
+     `user` TEXT, `depth` INTEGER NOT NULL, `source` TEXT, `puzzle` TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS `scores` (`mode` TEXT NOT NULL, `board` TEXT NOT NULL, `user` TEXT NOT NULL, \
+     `v1` INTEGER, `v2` INTEGER, `attempts` INTEGER NOT NULL DEFAULT 1, `detail` TEXT, `at` INTEGER NOT NULL, \
+     PRIMARY KEY (`mode`, `board`, `user`))",
 ];
 
 #[derive(Default)]
@@ -275,8 +296,43 @@ pub struct SoloManager {
     java_batches: bool,
     runtime: Arc<Mutex<SoloRuntime>>,
     games_in_flight: Arc<AtomicUsize>,
+    /// when old turns were last removed
+    turns_pruned_at: AtomicI64,
     host_runtime: RwLock<Option<Arc<dyn HostRuntime>>>,
     reload_hooks: Mutex<Vec<ReloadHook>>,
+    career_data: RwLock<Option<Arc<crate::career_content::CareerData>>>,
+}
+
+const COMPETITIVE_OPTION_KEYS: &[&str] = &["rated", "ladder", "career", "careerPayout", "payout", "tournamentId"];
+
+fn has_option_key(opts: &Value, key: &str) -> bool {
+    opts.get(key).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+}
+
+fn is_competitive_options(opts: &Value) -> bool {
+    COMPETITIVE_OPTION_KEYS.iter().any(|k| has_option_key(opts, k))
+}
+
+fn strip_competitive_options(opts: &mut serde_json::Map<String, Value>) {
+    for key in COMPETITIVE_OPTION_KEYS {
+        opts.remove(*key);
+    }
+}
+
+/// Returns true iff `user` is the sole human player seated at `table` (or the table owner if no human seat exists).
+fn is_solo_owner_of_table(table: &TableEntry, user: &str) -> bool {
+    let human_seats: Vec<&str> = table
+        .seats
+        .iter()
+        .filter(|s| !s.player_type.to_ascii_lowercase().contains("computer"))
+        .filter_map(|s| s.player_name.as_deref().filter(|n| !n.trim().is_empty()))
+        .collect();
+    if !human_seats.is_empty() {
+        human_seats.iter().any(|n| n.eq_ignore_ascii_case(user))
+            && human_seats.iter().all(|n| n.eq_ignore_ascii_case(user))
+    } else {
+        table.owner.eq_ignore_ascii_case(user)
+    }
 }
 
 impl SoloManager {
@@ -311,9 +367,15 @@ impl SoloManager {
             java_batches,
             runtime: Arc::new(Mutex::new(SoloRuntime::default())),
             games_in_flight: Arc::new(AtomicUsize::new(0)),
+            turns_pruned_at: AtomicI64::new(0),
             host_runtime: RwLock::new(None),
             reload_hooks: Mutex::new(Vec::new()),
+            career_data: RwLock::new(None),
         }))
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     pub fn packs_dir(&self) -> &Path {
@@ -468,6 +530,31 @@ impl SoloManager {
         Outcome::Result(Value::Array(list))
     }
 
+    /// Verifies that `user` owns the solo game `game_id` (either as the sole human player at its live table,
+    /// or as the recorded owner in `solo_turns` if the table has already closed).
+    async fn check_solo_game_access(&self, game_id: &str, user: &str) -> Result<Option<TableEntry>, Outcome> {
+        if let Some(table) = self.lobby.table_for_game(game_id) {
+            if is_solo_owner_of_table(&table, user) {
+                return Ok(Some(table));
+            }
+            return Err(Outcome::error(NOT_AUTHORIZED, "That game belongs to another player."));
+        }
+        let owns_turns =
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM `solo_turns` WHERE `gameId` = ? AND `user` = ? LIMIT 1")
+                .bind(game_id)
+                .bind(user)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        if owns_turns {
+            Ok(None)
+        } else {
+            Err(Outcome::error(NOT_AUTHORIZED, "That solo game was not found for your account."))
+        }
+    }
+
     /// Persists a turn snapshot emitted by `hostGameTurn` into `solo_turns`.
     pub async fn record_turn(&self, game_id: &str, user: Option<&str>, turn: i64, active_player: &str, line: &Value) {
         if game_id.is_empty() {
@@ -485,6 +572,22 @@ impl SoloManager {
                         .or(Some(t.owner))
                 })
             })
+            .or_else(|| {
+                line.get("start").and_then(|s| s.get("seats")).and_then(Value::as_array).and_then(|seats| {
+                    seats.iter().find_map(|s| {
+                        let is_human = s.get("human").and_then(Value::as_bool).unwrap_or_else(|| {
+                            s.get("playerType")
+                                .and_then(Value::as_str)
+                                .is_some_and(|pt| !pt.to_ascii_lowercase().contains("computer"))
+                        });
+                        if is_human {
+                            s.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
             .unwrap_or_default();
         let _ = sqlx::query(
             "INSERT OR REPLACE INTO `solo_turns` (`gameId`, `turn`, `user`, `activePlayer`, `line`, `createdAt`) \
@@ -498,16 +601,88 @@ impl SoloManager {
         .bind(now_ms())
         .execute(&self.pool)
         .await;
+        let (now, last) = (now_ms(), self.turns_pruned_at.load(Ordering::Relaxed));
+        if now - last >= PRUNE_EVERY_MS
+            && self.turns_pruned_at.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            self.prune_turns(now).await;
+        }
     }
 
+    /// Removes the turns of games past a player's newest `LINES_PER_USER`, or not played for `LINE_RETENTION_MS`
+    /// (Java's `SoloStore.pruneLines`). A game being played keeps its turns.
+    async fn prune_turns(&self, now: i64) {
+        let old = sqlx::query_as::<_, (String, String)>(
+            "SELECT `user`, `gameId` FROM (SELECT `user`, `gameId`, MAX(`createdAt`) AS `updated`, \
+             ROW_NUMBER() OVER (PARTITION BY `user` ORDER BY MAX(`createdAt`) DESC) AS `n` \
+             FROM `solo_turns` GROUP BY `user`, `gameId`) WHERE `updated` < ? OR `n` > ?",
+        )
+        .bind(now - LINE_RETENTION_MS)
+        .bind(LINES_PER_USER)
+        .fetch_all(&self.pool)
+        .await;
+        let old = match old {
+            Ok(old) => old,
+            Err(e) => return warn!("Solo: old turns couldn't be found: {e}"),
+        };
+        let running = self.lobby.running_game_ids();
+        let mut removed = 0;
+        for (user, game_id) in old.iter().filter(|(_, id)| !running.contains(id)) {
+            let deleted = sqlx::query("DELETE FROM `solo_turns` WHERE `gameId` = ? AND `user` = ?")
+                .bind(game_id)
+                .bind(user)
+                .execute(&self.pool)
+                .await;
+            match deleted {
+                Ok(_) => {
+                    self.games.forget_turns(game_id);
+                    removed += 1;
+                }
+                Err(e) => warn!("Solo: game {game_id}'s old turns couldn't be removed: {e}"),
+            }
+        }
+        if removed > 0 {
+            info!("Solo: removed the turns of {removed} old games");
+        }
+    }
+
+    /// A game carried on from a turn of another keeps the player's turns before it, so they can still be played again
+    /// (Java's `SoloGames.seedResumedTurns`). Its host sends the turn it starts from.
+    async fn carry_turns(&self, from_game: &str, to_game: &str, user: &str, prelude: Option<&Value>) {
+        let Some(from_turn) = prelude.and_then(|p| p["turn"].as_i64()) else { return };
+        let copied = sqlx::query(
+            "INSERT OR IGNORE INTO `solo_turns` (`gameId`, `turn`, `user`, `activePlayer`, `line`, `createdAt`) \
+             SELECT ?, `turn`, `user`, `activePlayer`, `line`, `createdAt` FROM `solo_turns` \
+             WHERE `gameId` = ? AND `user` = ? AND `turn` < ?",
+        )
+        .bind(to_game)
+        .bind(from_game)
+        .bind(user)
+        .bind(from_turn)
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = copied {
+            warn!("Solo: earlier turns from game {from_game} couldn't be carried over: {e}");
+            return;
+        }
+        let mut earlier = self.stored_turns(to_game, user).await;
+        earlier.retain(|t| t["turn"].as_i64().is_some_and(|n| n < from_turn));
+        self.games.carry_turns(to_game, earlier);
+    }
+
+    /// Loads recorded turns for `game_id`. Callers must verify ownership with `check_solo_game_access` first.
     async fn load_turns_for(&self, game_id: &str, user: &str) -> Vec<Value> {
         let mem = self.games.recorded_turns(game_id);
         if !mem.is_empty() {
             return mem;
         }
+        self.stored_turns(game_id, user).await
+    }
+
+    async fn stored_turns(&self, game_id: &str, user: &str) -> Vec<Value> {
         let rows = sqlx::query(
             "SELECT `turn`, `activePlayer`, `line`, `createdAt` FROM `solo_turns` \
-             WHERE `gameId` = ? AND (`user` = ? OR `user` = '') ORDER BY `turn` ASC",
+             WHERE `gameId` = ? AND `user` = ? ORDER BY `turn` ASC",
         )
         .bind(game_id)
         .bind(user)
@@ -638,6 +813,7 @@ impl SoloManager {
         });
         let mut options = data.get("options").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
         if let Some(obj) = options.as_object_mut() {
+            strip_competitive_options(obj);
             obj.insert("lines".into(), json!(true));
             if let Some(p) = prelude.as_ref() {
                 obj.insert("prelude".into(), p.clone());
@@ -645,7 +821,11 @@ impl SoloManager {
         }
         let seats = seats_from_saved_data(&data, prelude.as_ref(), user);
         match self.lobby.create_and_start_match(user, &table_name, &game_type, &deck_type, options, seats) {
-            Ok((table_id, game_id)) => Outcome::Result(json!({"tableId": table_id, "gameId": game_id})),
+            Ok((table_id, game_id)) => {
+                let source = data["gameId"].as_str().unwrap_or("");
+                self.carry_turns(source, &game_id, user, prelude.as_ref()).await;
+                Outcome::Result(json!({"tableId": table_id, "gameId": game_id}))
+            }
             Err(e) => Outcome::error(INVALID_PARAMS, e),
         }
     }
@@ -673,8 +853,15 @@ impl SoloManager {
         if game_id.is_empty() {
             return Outcome::error(INVALID_PARAMS, "gameId is required");
         }
-        let table = self.lobby.table_for_game(game_id);
-        self.save_game_snapshot(user, game_id, table.as_ref()).await;
+        let table = match self.check_solo_game_access(game_id, user).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return Outcome::error(INVALID_PARAMS, "That game is no longer running."),
+            Err(e) => return e,
+        };
+        if is_competitive_options(&table.options) {
+            return Outcome::error(INVALID_PARAMS, "Competitive or Career games cannot be saved and left.");
+        }
+        self.save_game_snapshot(user, game_id, Some(&table)).await;
         self.leave_running_game(user, game_id, true);
         Outcome::Result(Value::Bool(true))
     }
@@ -687,7 +874,13 @@ impl SoloManager {
         if game_id.is_empty() {
             return Outcome::error(INVALID_PARAMS, "gameId is required");
         }
-        let table = self.lobby.table_for_game(game_id);
+        let table = match self.check_solo_game_access(game_id, user).await {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if table.as_ref().is_some_and(|t| is_competitive_options(&t.options)) {
+            return Outcome::error(INVALID_PARAMS, "Competitive or Career games cannot be forked.");
+        }
         let turns = self.load_turns_for(game_id, user).await;
         let prelude = turns.last().and_then(|t| t.get("line")).filter(|v| v.is_object()).cloned();
         let table_name = table.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Solo Fork".into());
@@ -695,6 +888,7 @@ impl SoloManager {
         let deck_type = table.as_ref().map(|t| t.deck_type.clone()).unwrap_or_else(|| "Constructed - Freeform".into());
         let mut options = table.as_ref().map(|t| t.options.clone()).unwrap_or_else(|| json!({}));
         if let Some(obj) = options.as_object_mut() {
+            strip_competitive_options(obj);
             obj.insert("lines".into(), json!(true));
             if let Some(p) = prelude.as_ref() {
                 obj.insert("prelude".into(), p.clone());
@@ -706,7 +900,10 @@ impl SoloManager {
                 Ok(ids) => ids,
                 Err(e) => return Outcome::error(INVALID_PARAMS, e),
             };
-        self.leave_running_game(user, game_id, false);
+        self.carry_turns(game_id, &new_game_id, user, prelude.as_ref()).await;
+        if table.is_some() {
+            self.leave_running_game(user, game_id, false);
+        }
         Outcome::Result(json!({"tableId": table_id, "gameId": new_game_id}))
     }
 
@@ -715,6 +912,16 @@ impl SoloManager {
             return Outcome::error(NOT_AUTHORIZED, "Sign in first");
         };
         let game_id = params.first().and_then(Value::as_str).unwrap_or("");
+        if game_id.is_empty() {
+            return Outcome::Result(Value::Array(Vec::new()));
+        }
+        let table = match self.check_solo_game_access(game_id, user).await {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if table.as_ref().is_some_and(|t| is_competitive_options(&t.options)) {
+            return Outcome::error(NOT_AUTHORIZED, "Competitive or Career games cannot expose solo turn history.");
+        }
         let mem = self.games.recorded_turns(game_id);
         if !mem.is_empty() {
             let out: Vec<Value> = mem
@@ -730,7 +937,7 @@ impl SoloManager {
         }
         let rows = sqlx::query(
             "SELECT `turn`, `activePlayer`, `createdAt` FROM `solo_turns` \
-             WHERE `gameId` = ? AND (`user` = ? OR `user` = '') ORDER BY `turn` ASC",
+             WHERE `gameId` = ? AND `user` = ? ORDER BY `turn` ASC",
         )
         .bind(game_id)
         .bind(user)
@@ -758,8 +965,14 @@ impl SoloManager {
         if game_id.is_empty() {
             return Outcome::error(INVALID_PARAMS, "gameId is required");
         }
+        let table = match self.check_solo_game_access(game_id, user).await {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if table.as_ref().is_some_and(|t| is_competitive_options(&t.options)) {
+            return Outcome::error(NOT_AUTHORIZED, "Competitive or Career games cannot be branched.");
+        }
         let wanted_turn = params.get(1).and_then(Value::as_i64);
-        let table = self.lobby.table_for_game(game_id);
         let turns = self.load_turns_for(game_id, user).await;
         let chosen = match wanted_turn {
             Some(t) => turns.iter().find(|entry| entry["turn"].as_i64() == Some(t)).or_else(|| turns.last()),
@@ -772,11 +985,7 @@ impl SoloManager {
         let deck_type = table.as_ref().map(|t| t.deck_type.clone()).unwrap_or_else(|| "Constructed - Freeform".into());
         let mut options = table.as_ref().map(|t| t.options.clone()).unwrap_or_else(|| json!({}));
         if let Some(obj) = options.as_object_mut() {
-            obj.remove("career");
-            obj.remove("careerPayout");
-            obj.remove("payout");
-            obj.remove("rated");
-            obj.remove("ladder");
+            strip_competitive_options(obj);
             obj.insert("lines".into(), json!(true));
             if let Some(p) = prelude.as_ref() {
                 obj.insert("prelude".into(), p.clone());
@@ -788,6 +997,7 @@ impl SoloManager {
                 Ok(ids) => ids,
                 Err(e) => return Outcome::error(INVALID_PARAMS, e),
             };
+        self.carry_turns(game_id, &new_game_id, user, prelude.as_ref()).await;
         if table.is_some() {
             self.save_game_snapshot(user, game_id, table.as_ref()).await;
             self.leave_running_game(user, game_id, false);
@@ -821,6 +1031,15 @@ impl SoloManager {
         let game_id = params.first().and_then(Value::as_str).unwrap_or("").trim();
         if game_id.is_empty() {
             return Outcome::error(INVALID_PARAMS, "gameId is required");
+        }
+        let Some(table) = self.lobby.table_for_game(game_id) else {
+            return Outcome::error(INVALID_PARAMS, "That game isn't running.");
+        };
+        if !is_solo_owner_of_table(&table, user) {
+            return Outcome::error(NOT_AUTHORIZED, "Only the sole human player can export a solo game as a puzzle.");
+        }
+        if is_competitive_options(&table.options) || has_option_key(&table.options, "noPractice") {
+            return Outcome::error(INVALID_PARAMS, "Competitive or no-practice games cannot be exported as puzzles.");
         }
         let name = params.get(2).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let text = params.get(3).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -1336,6 +1555,7 @@ impl SoloManager {
     }
 
     async fn run_content_reload_hooks(&self) -> Vec<crate::career_content::ContentPackReport> {
+        *self.career_data.write().unwrap() = None;
         let hooks = self.reload_hooks.lock().unwrap().clone();
         let mut merged: Vec<crate::career_content::ContentPackReport> = Vec::new();
         for hook in hooks {
@@ -1409,7 +1629,17 @@ impl SoloManager {
         if file.is_empty() {
             return Outcome::error(INVALID_PARAMS, "file is required");
         }
-        let data = crate::career_content::CareerData::load_default(Some(&self.packs_dir));
+        let data = {
+            let cached = self.career_data.read().unwrap().clone();
+            match cached {
+                Some(d) => d,
+                None => {
+                    let loaded = Arc::new(crate::career_content::CareerData::load_default(Some(&self.packs_dir)));
+                    *self.career_data.write().unwrap() = Some(loaded.clone());
+                    loaded
+                }
+            }
+        };
         if let Some(deck) = data.resolve_deck(file) {
             return Outcome::Result(deck);
         }
@@ -1521,12 +1751,18 @@ impl SoloManager {
     }
 
     fn rpc_solo_table_mark(&self, caller: &Caller, params: &[Value]) -> Outcome {
-        if caller.user.is_none() {
+        let Some(user) = caller.user.as_deref() else {
             return Outcome::error(NOT_AUTHORIZED, "Sign in first");
-        }
+        };
         let tid = params.first().and_then(Value::as_str).unwrap_or("").to_string();
         if tid.is_empty() {
             return Outcome::error(INVALID_PARAMS, "tableId is required");
+        }
+        let Some(table) = self.lobby.table_by_id(&tid) else {
+            return Outcome::error(INVALID_PARAMS, "Table not found");
+        };
+        if !is_solo_owner_of_table(&table, user) {
+            return Outcome::error(NOT_AUTHORIZED, "That table belongs to another player.");
         }
         let ghost = params.get(1).and_then(Value::as_str).map(str::to_string);
         let adaptive = params.get(2).and_then(Value::as_str).map(str::to_string);
@@ -2144,7 +2380,7 @@ mod tests {
         let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
         let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
         let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
-        let solo = SoloManager::in_memory(sessions, lobby, games).await.unwrap();
+        let solo = SoloManager::in_memory(sessions, lobby.clone(), games).await.unwrap();
         solo.set_host_runtime(Arc::new(MockHostRuntime { delay_ms: 0 }));
         let alice = Caller { user: Some("Alice".into()), connection: 1, ..Caller::default() };
 
@@ -2224,9 +2460,19 @@ mod tests {
         assert_eq!(pod_fetched["status"], json!("done"));
         assert_eq!(pod_fetched["result"]["winsBySeat"], json!([1, 1, 1, 1]));
 
-        // Live puzzle export delegates to host runtime
+        // Live puzzle export requires a non-competitive solo table owned by the caller
+        let (_, solo_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Solo Export Test",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
         let Outcome::Result(exported) =
-            solo.call(&alice, &req("gamePuzzleExport", vec![json!("g-live"), json!("s1"), json!("Bolt Lethal")])).await
+            solo.call(&alice, &req("gamePuzzleExport", vec![json!(solo_gid), json!("s1"), json!("Bolt Lethal")])).await
         else {
             panic!("expected puzzle export");
         };
@@ -2250,7 +2496,7 @@ mod tests {
         let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
         let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
         let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
-        let solo = SoloManager::in_memory(sessions, lobby, games).await.unwrap();
+        let solo = SoloManager::in_memory(sessions, lobby.clone(), games).await.unwrap();
         solo.set_host_runtime(Arc::new(MockHostRuntime { delay_ms: 200 }));
         let alice = Caller { user: Some("Alice".into()), connection: 1, ..Caller::default() };
 
@@ -2286,6 +2532,145 @@ mod tests {
         ] {
             assert_eq!(solo.call(&alice, &req(method, params)).await, Outcome::Declined, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn old_games_turns_are_removed() {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
+        let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = SoloManager::in_memory(sessions.clone(), lobby.clone(), games.clone()).await.unwrap();
+        let (now, day) = (now_ms(), 24 * 60 * 60 * 1000);
+        // a game of two turns, the last one played this many days ago
+        let played = |gid: String, user: &'static str, days: i64| {
+            let (solo, games) = (solo.clone(), games.clone());
+            async move {
+                for (turn, at) in [(1, now - days * day - 60_000), (2, now - days * day)] {
+                    let line = json!({"turn": turn});
+                    let params = vec![json!(gid), json!(""), json!(turn), json!(""), line.clone()];
+                    games.call(&Caller::default(), &req("hostGameTurn", params)).await;
+                    sqlx::query("INSERT INTO `solo_turns` VALUES (?, ?, ?, '', ?, ?)")
+                        .bind(&gid)
+                        .bind(turn)
+                        .bind(user)
+                        .bind(line.to_string())
+                        .bind(at)
+                        .execute(&solo.pool)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let (_, running) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Solo",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        played(running.clone(), "Alice", 30).await;
+        for days in 0..6 {
+            // one player, however the name is written
+            played(format!("alice-{days}"), if days % 2 == 0 { "Alice" } else { "alice" }, days).await;
+        }
+        played("bob-6".into(), "Bob", 6).await;
+        played("bob-8".into(), "Bob", 8).await;
+
+        // an old row under another name doesn't take the owner's turns with it
+        sqlx::query("INSERT INTO `solo_turns` VALUES ('alice-0', 0, '', '', '{}', ?)")
+            .bind(now - 30 * day)
+            .execute(&solo.pool)
+            .await
+            .unwrap();
+
+        solo.prune_turns(now).await;
+        assert!(solo.stored_turns("alice-0", "").await.is_empty());
+        let kept: Vec<String> = sqlx::query_scalar("SELECT DISTINCT `gameId` FROM `solo_turns` ORDER BY `gameId`")
+            .fetch_all(&solo.pool)
+            .await
+            .unwrap();
+        let mut expected: Vec<String> = (0..5).map(|days| format!("alice-{days}")).collect();
+        expected.extend(["bob-6".to_string(), running.clone()]);
+        expected.sort();
+        assert_eq!(kept, expected, "the newest five, a week back, and the game being played");
+        for id in &kept {
+            assert_eq!(solo.stored_turns(id, if id == "bob-6" { "Bob" } else { "Alice" }).await.len(), 2, "{id}");
+            if id != "alice-0" {
+                assert_eq!(games.recorded_turns(id).len(), 2, "{id}");
+            }
+        }
+        assert!(games.recorded_turns("alice-5").is_empty() && games.recorded_turns("bob-8").is_empty());
+
+        // recording a turn removes old ones by itself, at most once an hour
+        played("bob-9".into(), "Bob", 9).await;
+        solo.record_turn(&running, None, 3, "", &json!({"turn": 3})).await;
+        assert!(solo.stored_turns("bob-9", "Bob").await.is_empty());
+        played("bob-9".into(), "Bob", 9).await;
+        solo.record_turn(&running, None, 4, "", &json!({"turn": 4})).await;
+        assert_eq!(solo.stored_turns("bob-9", "Bob").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_carried_on_game_keeps_its_players_earlier_turns() {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
+        let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = SoloManager::in_memory(sessions.clone(), lobby.clone(), games.clone()).await.unwrap();
+        let caller = |name: &str| Caller { user: Some(name.into()), ..Caller::default() };
+        let (alice, bob) = (caller("Alice"), caller("Bob"));
+        // a turn as the gateway reports it: to the game manager's memory, then to the database
+        let host_turn = |gid: String, turn: i64, seed: i64| {
+            let (solo, games) = (solo.clone(), games.clone());
+            async move {
+                let line = json!({"turn": turn, "calls": [], "start": {"gameId": gid, "seed": seed, "seats": []}});
+                let params = vec![json!(gid), json!(""), json!(turn), json!("p"), line.clone()];
+                games.call(&Caller::default(), &req("hostGameTurn", params)).await;
+                solo.record_turn(&gid, None, turn, "p", &line).await;
+            }
+        };
+        let numbers = |turns: Vec<Value>| turns.iter().map(|t| t["turn"].as_i64().unwrap()).collect::<Vec<_>>();
+        let new_game = |outcome: Outcome| match outcome {
+            Outcome::Result(v) => v["gameId"].as_str().unwrap().to_string(),
+            other => panic!("expected a new game: {other:?}"),
+        };
+
+        let (_, first) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Solo",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        // played to turn 4, rolled back to turn 2, and on to turn 3 again
+        for (turn, seed) in [(1, 1), (2, 1), (3, 1), (4, 1), (2, 2), (3, 2)] {
+            host_turn(first.clone(), turn, seed).await;
+        }
+
+        let forked = new_game(solo.call(&alice, &req("soloFork", vec![json!(first)])).await);
+        host_turn(forked.clone(), 3, 2).await;
+        let turns = games.recorded_turns(&forked);
+        assert_eq!(numbers(turns.clone()), [1, 2, 3], "each turn once, without the ones rolled back");
+        assert_eq!(turns[1]["line"]["start"]["seed"], 2, "turn 2 as it was played last");
+        assert_eq!(numbers(solo.stored_turns(&forked, "Alice").await), [1, 2, 3], "kept across a restart too");
+
+        // a save of the carried-on game, resumed
+        solo.call(&alice, &req("soloSaveAndLeave", vec![json!(forked)])).await;
+        let Outcome::Result(saves) = solo.call(&alice, &req("soloSaves", vec![])).await else { panic!("no saves") };
+        let resumed = new_game(solo.call(&alice, &req("soloResume", vec![saves[0]["id"].clone()])).await);
+        assert_eq!(numbers(games.recorded_turns(&resumed)), [1, 2]);
+
+        let what_if = new_game(solo.call(&alice, &req("soloWhatIf", vec![json!(forked), json!(2)])).await);
+        assert_eq!(numbers(games.recorded_turns(&what_if)), [1], "only the turns before the one played again");
+
+        // another player can't carry the game on, so gets none of its turns
+        let theirs = solo.call(&bob, &req("soloWhatIf", vec![json!(forked), json!(3)])).await;
+        assert!(matches!(theirs, Outcome::Error { .. }), "{theirs:?}");
     }
 
     #[tokio::test]
@@ -2423,5 +2808,327 @@ mod tests {
         assert_eq!(wi2_host["data"]["prelude"]["turn"], 1);
         let PushEvent::Event(wi2_start) = rx.try_recv().unwrap() else { panic!("expected what-if2 START_GAME") };
         assert_eq!(wi2_start["method"], "START_GAME");
+    }
+
+    #[tokio::test]
+    async fn solo_game_rpcs_reject_other_players_and_multiplayer_tables() {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
+        let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = SoloManager::in_memory(sessions.clone(), lobby.clone(), games.clone()).await.unwrap();
+
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx_a);
+        let alice = Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 1, ..Caller::default() };
+        sessions.call(&alice, &req("connectUser", vec![json!("Alice"), json!(""), json!("sa")])).await;
+
+        let (tx_b, _rx_b) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(2, "127.0.0.1", tx_b);
+        let bob = Caller { user: Some("Bob".into()), ip: "127.0.0.1".into(), connection: 2, ..Caller::default() };
+        sessions.call(&bob, &req("connectUser", vec![json!("Bob"), json!(""), json!("sb")])).await;
+
+        let (alice_tid, alice_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Alice Solo",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        let _ = rx_a.try_recv().unwrap(); // HOST_GAME
+        let _ = rx_a.try_recv().unwrap(); // START_GAME
+
+        let turn_line = json!({"turn": 1, "calls": [], "start": {"gameId": alice_gid, "seed": 42, "seats": [{"name": "Alice", "human": true}]}});
+        // Populate both GameManager memory and solo_turns DB
+        let _ = games
+            .call(
+                &alice,
+                &req("hostGameTurn", vec![json!(alice_gid), json!("tok"), json!(1), json!("p-a"), turn_line.clone()]),
+            )
+            .await;
+        solo.record_turn(&alice_gid, None, 1, "p-a", &turn_line).await;
+
+        let assert_denied = |out: Outcome, label: &str| match out {
+            Outcome::Error { code, .. } => assert_eq!(code, NOT_AUTHORIZED, "{label} should return NOT_AUTHORIZED"),
+            other => panic!("{label} should be denied, got {other:?}"),
+        };
+
+        // Running solo game: Bob is refused on every solo game/table RPC
+        assert_denied(solo.call(&bob, &req("soloTurns", vec![json!(alice_gid)])).await, "bob soloTurns live");
+        assert_denied(
+            solo.call(&bob, &req("soloWhatIf", vec![json!(alice_gid), json!(1)])).await,
+            "bob soloWhatIf live",
+        );
+        assert_denied(solo.call(&bob, &req("soloFork", vec![json!(alice_gid)])).await, "bob soloFork live");
+        assert_denied(solo.call(&bob, &req("soloSaveAndLeave", vec![json!(alice_gid)])).await, "bob saveAndLeave live");
+        assert_denied(
+            solo.call(&bob, &req("soloTableMark", vec![json!(alice_tid), json!("g"), json!("a")])).await,
+            "bob soloTableMark live",
+        );
+        assert!(lobby.table_for_game(&alice_gid).is_some(), "Alice's live table must remain open");
+        assert!(rx_a.try_recv().is_err(), "Alice must not receive unsolicited events from Bob");
+        let Outcome::Result(bob_saves) = solo.call(&bob, &req("soloSaves", vec![])).await else {
+            panic!("expected soloSaves");
+        };
+        assert_eq!(bob_saves.as_array().unwrap().len(), 0);
+
+        // Finished solo game: close Alice's table while turns stay in memory + DB
+        lobby.close_table_for_game(&alice_gid, true);
+        assert_denied(solo.call(&bob, &req("soloTurns", vec![json!(alice_gid)])).await, "bob soloTurns finished");
+        assert_denied(
+            solo.call(&bob, &req("soloWhatIf", vec![json!(alice_gid), json!(1)])).await,
+            "bob soloWhatIf finished",
+        );
+        assert_denied(solo.call(&bob, &req("soloFork", vec![json!(alice_gid)])).await, "bob soloFork finished");
+        assert!(rx_a.try_recv().is_err(), "Alice must not receive START_GAME from Bob on finished game");
+
+        // Alice can still inspect and branch her own finished game
+        let Outcome::Result(a_turns) = solo.call(&alice, &req("soloTurns", vec![json!(alice_gid)])).await else {
+            panic!("alice should read own finished turns");
+        };
+        assert_eq!(a_turns.as_array().unwrap().len(), 1);
+        let Outcome::Result(a_wi) = solo.call(&alice, &req("soloWhatIf", vec![json!(alice_gid), json!(1)])).await
+        else {
+            panic!("alice should launch what-if from own finished game");
+        };
+        assert!(a_wi["gameId"].as_str().is_some());
+        let _ = rx_a.try_recv(); // HOST_GAME
+        let _ = rx_a.try_recv(); // START_GAME
+
+        // Human-vs-human table: neither player may use solo RPCs on it
+        let pvp_seats = vec![
+            SeatLaunch {
+                name: "Alice".into(),
+                player_type: "HUMAN".into(),
+                skill: 6,
+                deck: default_solo_deck("Mountain", "Raging Goblin", "Lightning Bolt"),
+            },
+            SeatLaunch {
+                name: "Bob".into(),
+                player_type: "HUMAN".into(),
+                skill: 6,
+                deck: default_solo_deck("Forest", "Grizzly Bears", "Giant Growth"),
+            },
+        ];
+        let (_, pvp_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "PvP Duel",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                pvp_seats,
+            )
+            .unwrap();
+        for (who, label) in [(&alice, "alice"), (&bob, "bob")] {
+            assert_denied(solo.call(who, &req("soloTurns", vec![json!(pvp_gid)])).await, &format!("{label} pvp turns"));
+            assert_denied(
+                solo.call(who, &req("soloWhatIf", vec![json!(pvp_gid)])).await,
+                &format!("{label} pvp whatIf"),
+            );
+            assert_denied(solo.call(who, &req("soloFork", vec![json!(pvp_gid)])).await, &format!("{label} pvp fork"));
+            assert_denied(
+                solo.call(who, &req("soloSaveAndLeave", vec![json!(pvp_gid)])).await,
+                &format!("{label} pvp saveAndLeave"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn puzzle_export_and_solo_ops_reject_competitive_and_non_solo_tables() {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
+        let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = SoloManager::in_memory(sessions.clone(), lobby.clone(), games).await.unwrap();
+        solo.set_host_runtime(Arc::new(MockHostRuntime { delay_ms: 0 }));
+
+        let (tx_a, _rx_a) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_b, _rx_b) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx_a);
+        sessions.register_connection(2, "127.0.0.1", tx_b);
+        let alice = Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 1, ..Caller::default() };
+        let bob = Caller { user: Some("Bob".into()), ip: "127.0.0.1".into(), connection: 2, ..Caller::default() };
+        sessions.call(&alice, &req("connectUser", vec![json!("Alice"), json!(""), json!("s1")])).await;
+        sessions.call(&bob, &req("connectUser", vec![json!("Bob"), json!(""), json!("s2")])).await;
+
+        // Every competitive/noPractice flag blocks gamePuzzleExport; competitive flags also block saveAndLeave and fork.
+        let blocked_options = [
+            ("rated", json!({"rated": true})),
+            ("ladder", json!({"ladder": true})),
+            ("career", json!({"career": {"user": "Alice", "kind": "duel"}})),
+            ("careerPayout", json!({"careerPayout": true})),
+            ("payout", json!({"payout": {"coins": 20}})),
+            ("tournamentId", json!({"tournamentId": "t-1"})),
+        ];
+        for (label, opts) in blocked_options {
+            let (_, gid) = lobby
+                .create_and_start_match(
+                    "Alice",
+                    label,
+                    "Two Player Duel",
+                    "Constructed - Freeform",
+                    opts,
+                    default_solo_seats("Alice"),
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    solo.call(&alice, &req("gamePuzzleExport", vec![json!(gid), json!("s1")])).await,
+                    Outcome::Error { .. }
+                ),
+                "gamePuzzleExport must reject {label}"
+            );
+            assert!(
+                matches!(
+                    solo.call(&alice, &req("soloSaveAndLeave", vec![json!(gid), json!("s1")])).await,
+                    Outcome::Error { .. }
+                ),
+                "soloSaveAndLeave must reject {label}"
+            );
+            assert!(
+                matches!(
+                    solo.call(&alice, &req("soloFork", vec![json!(gid), json!("s1")])).await,
+                    Outcome::Error { .. }
+                ),
+                "soloFork must reject {label}"
+            );
+        }
+
+        // noPractice alone also blocks gamePuzzleExport.
+        let (_, np_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "NoPractice",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"noPractice": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        assert!(matches!(
+            solo.call(&alice, &req("gamePuzzleExport", vec![json!(np_gid), json!("s1")])).await,
+            Outcome::Error { .. }
+        ));
+
+        // Non-owner and PvP tables block gamePuzzleExport.
+        let (_, alice_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Alice Solo",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        assert!(matches!(
+            solo.call(&bob, &req("gamePuzzleExport", vec![json!(alice_gid), json!("s2")])).await,
+            Outcome::Error { .. }
+        ));
+
+        let pvp_seats = vec![
+            SeatLaunch {
+                name: "Alice".into(),
+                player_type: "HUMAN".into(),
+                skill: 6,
+                deck: default_solo_deck("Mountain", "Raging Goblin", "Lightning Bolt"),
+            },
+            SeatLaunch {
+                name: "Bob".into(),
+                player_type: "HUMAN".into(),
+                skill: 6,
+                deck: default_solo_deck("Forest", "Grizzly Bears", "Giant Growth"),
+            },
+        ];
+        let (_, pvp_gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "PvP Export",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"lines": true}),
+                pvp_seats,
+            )
+            .unwrap();
+        assert!(matches!(
+            solo.call(&alice, &req("gamePuzzleExport", vec![json!(pvp_gid), json!("s1")])).await,
+            Outcome::Error { .. }
+        ));
+
+        // soloResume strips competitive option keys stored in a saved game.
+        let poisoned = json!({
+            "tableName": "Poisoned Save",
+            "gameType": "Two Player Duel",
+            "deckType": "Constructed - Freeform",
+            "options": {
+                "rated": true,
+                "ladder": true,
+                "career": {"user": "Alice"},
+                "careerPayout": true,
+                "payout": {"coins": 500},
+                "tournamentId": "t-9",
+                "lines": true
+            }
+        });
+        sqlx::query(
+            "INSERT INTO `solo_saves` (`id`, `user`, `name`, `format`, `turn`, `updatedAt`, `data`) \
+             VALUES ('save-poison', 'Alice', 'Poisoned', 'Constructed - Freeform', 1, 1, ?)",
+        )
+        .bind(poisoned.to_string())
+        .execute(solo.pool())
+        .await
+        .unwrap();
+        let Outcome::Result(resumed) = solo.call(&alice, &req("soloResume", vec![json!("save-poison")])).await else {
+            panic!("expected soloResume to succeed with stripped options");
+        };
+        let res_table = lobby.table_for_game(resumed["gameId"].as_str().unwrap()).expect("resumed table");
+        assert!(!is_competitive_options(&res_table.options));
+        assert_eq!(res_table.options.get("lines"), Some(&json!(true)));
+    }
+
+    #[tokio::test]
+    async fn solo_turns_and_what_if_reject_competitive_and_expand_caps_cards() {
+        let sessions = SessionManager::in_memory(ServerConfig::default()).await.unwrap();
+        let lobby = LobbyManager::in_memory(sessions.clone(), EventManager::new()).await.unwrap();
+        let games = GameManager::new(std::env::temp_dir(), sessions.clone(), lobby.clone());
+        let solo = SoloManager::in_memory(sessions.clone(), lobby.clone(), games).await.unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        sessions.register_connection(1, "127.0.0.1", tx);
+        let alice = Caller { user: Some("Alice".into()), ip: "127.0.0.1".into(), connection: 1, ..Caller::default() };
+        sessions.call(&alice, &req("connectUser", vec![json!("Alice"), json!(""), json!("s1")])).await;
+
+        let (_, gid) = lobby
+            .create_and_start_match(
+                "Alice",
+                "Ranked Career",
+                "Two Player Duel",
+                "Constructed - Freeform",
+                json!({"career": {"user": "Alice", "kind": "duel"}}),
+                default_solo_seats("Alice"),
+            )
+            .unwrap();
+        assert!(matches!(
+            solo.call(&alice, &req("soloTurns", vec![json!(gid)])).await,
+            Outcome::Error { code, .. } if code == NOT_AUTHORIZED
+        ));
+        assert!(matches!(
+            solo.call(&alice, &req("soloWhatIf", vec![json!(gid), json!(1)])).await,
+            Outcome::Error { code, .. } if code == NOT_AUTHORIZED
+        ));
+
+        let huge_deck = json!({
+            "cards": (0..50).map(|i| json!({"cardName": format!("Card {i}"), "amount": 100})).collect::<Vec<_>>()
+        });
+        let expanded = expand_deck_section(Some(&huge_deck), "cards");
+        assert_eq!(expanded.len(), crate::validate::MAX_CARDS_PER_DECK);
+
+        // metaDeck populates cache and returns cleanly on repeated calls
+        let Outcome::Result(_) = solo.call(&alice, &req("metaDeck", vec![json!("missing.dck")])).await else {
+            panic!("expected metaDeck result");
+        };
+        assert!(solo.career_data.read().unwrap().is_some());
     }
 }

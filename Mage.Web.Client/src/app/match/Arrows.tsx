@@ -111,8 +111,8 @@ export function Arrows({ sourceId, targetIds, targetLabels, live, attacks, leads
     };
     handle = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(handle);
-    // a resized window moves everything: measure again
-  }, [sourceId, targetKey, stage.scale, stage.width, stage.height, layoutTick, hasFreeOffsets]);
+    // a resized window moves everything, and the stack makes room while you choose targets: measure again
+  }, [sourceId, targetKey, live, stage.scale, stage.width, stage.height, layoutTick, hasFreeOffsets]);
 
   // the backstop for a drag whose card never heard the release: any release, or leaving the window, ends the line
   const lineHeld = !!blockDrag;

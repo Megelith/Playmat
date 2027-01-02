@@ -19,7 +19,7 @@ import { LevelBadge } from '../social/LevelBadge';
 import { usePresence } from './presence';
 import { isMatchObjectKey, preventMatchObjectMouseFocus } from './keyboard';
 import { motionAllowed } from './flip';
-import { changeIn } from './beats';
+import { changeIn, lifeStepsIn } from './beats';
 import { useCountedNumber } from './useCountedNumber';
 import { useSettings } from '../stores/settings';
 import { useBrowserAi } from '../../core/ai/browserAiManager';
@@ -52,6 +52,8 @@ export interface PlayerPlateProps {
   onHoverChange?(hovering: boolean): void;
   /** outside your range of influence: you can't affect this player, nor they you */
   outOfRange?: boolean;
+  /** this player is your teammate/partner (e.g. Two-Headed Giant) */
+  isPartner?: boolean;
   /** the look the player chose (servers with accounts): their Career avatar and title, a supporter's ring and heart */
   look?: PlayerLook | null;
 }
@@ -124,30 +126,93 @@ function useRopeSeconds(player: PlayerView): number {
 }
 
 /**
- * The value as of its change's beat in the view's timeline (beats.ts): a life total drops as the hit lands. Vfx notes
- * the beat in the same commit's effects, read just after them.
+ * Life total synced to the view's timeline (beats.ts): drops step-by-step when several hits land in one update,
+ * otherwise waits for the single hit's beat. Vfx notes beats in the same commit's effects, read right after them.
  */
-function useOnBeat(value: number, id: string | undefined): number {
+function useLifeOnBeat(value: number, id: string | undefined): number {
   const [shown, setShown] = useState(value);
+  const shownRef = useRef(value);
   useEffect(() => {
-    let timer = setTimeout(() => {
-      timer = setTimeout(() => setShown(value), changeIn(id));
+    shownRef.current = shown;
+  }, [shown]);
+  useEffect(() => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const read = setTimeout(() => {
+      const steps = lifeStepsIn(id);
+      if (steps.length >= 2 && steps[steps.length - 1].at > 0) {
+        let running = shownRef.current;
+        steps.forEach((step, index) => {
+          const isLast = index === steps.length - 1;
+          running += step.delta;
+          const nextValue = isLast ? value : running;
+          timers.push(setTimeout(() => {
+            shownRef.current = nextValue;
+            setShown(nextValue);
+          }, step.at));
+        });
+      } else {
+        timers.push(setTimeout(() => {
+          shownRef.current = value;
+          setShown(value);
+        }, changeIn(id)));
+      }
     }, 0);
-    return () => clearTimeout(timer);
+    timers.push(read);
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+    };
   }, [value, id]);
   return shown;
+}
+
+/**
+ * Delays showing `OUT` until the lethal hit connects and life finishes counting down, while keeping concedes
+ * and disconnects (no pending damage beat) immediate.
+ */
+function useOutOnBeat(hasLeft: boolean, id: string | undefined, counting: boolean): boolean {
+  const [out, setOut] = useState(hasLeft);
+  const outRef = useRef(hasLeft);
+  useEffect(() => {
+    outRef.current = out;
+  }, [out]);
+  useEffect(() => {
+    if (!hasLeft) {
+      outRef.current = false;
+      const reset = setTimeout(() => setOut(false), 0);
+      return () => clearTimeout(reset);
+    }
+    if (outRef.current) return;
+    let timer = setTimeout(() => {
+      const delay = changeIn(id);
+      if (delay <= 0) {
+        outRef.current = true;
+        setOut(true);
+        return;
+      }
+      const hold = counting ? 520 : 140;
+      timer = setTimeout(() => {
+        outRef.current = true;
+        setOut(true);
+      }, delay + hold);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [hasLeft, id, counting]);
+  return hasLeft ? out : false;
 }
 
 /** A player's seat: who they are, their life, counters, floating mana and clock. */
 export function PlayerPlate({
   player, isMe, targetable, selected, deciding, sleeve, onClick, toPay, payable, onPay,
-  commanderDamage = [], compact = false, commanderDamageExpanded, onHoverChange, outOfRange = false, look,
+  commanderDamage = [], compact = false, commanderDamageExpanded, onHoverChange, outOfRange = false, isPartner = false, look,
 }: PlayerPlateProps) {
   const t = useT();
+  // fancy combat effects (#413): the total counts down (or up) instead of jumping
+  const fancy = useSettings((state) => state.settings.combatFx !== 'simple' && state.settings.animations);
+  const counting = fancy && motionAllowed();
   // the total changes when what changes it lands on the table (the swing connecting, the motes arriving), not before
-  const life = useOnBeat(player.life ?? 0, player.playerId);
-  // a player out of the game (lost, conceded or left: leaving loses) has no life worth showing, however low it went
-  const out = !!player.hasLeft;
+  const life = useLifeOnBeat(player.life ?? 0, player.playerId);
+  // a player out of the game (lost, conceded or left: leaving loses) shows OUT only after lethal damage finishes
+  const out = useOutOnBeat(!!player.hasLeft, player.playerId, counting);
   const previous = useRef(life);
   const [delta, setDelta] = useState<{ value: number; key: number } | null>(null);
   // commander damage can be toggled open/closed per seat; multiplayer left-column seats start collapsed so they never crowd the board
@@ -158,9 +223,6 @@ export function PlayerPlate({
   const highestCmdr = commanderDamage.reduce((max, hit) => Math.max(max, hit.amount), 0);
   const cmdrSummary = commanderDamage.map((hit) => `${hit.name}: ${hit.amount}/${COMMANDER_DAMAGE_LETHAL}`).join('\n');
   const disconnected = useDisconnected(out ? undefined : player.name);
-  // fancy combat effects (#413): the total counts down (or up) instead of jumping
-  const fancy = useSettings((state) => state.settings.combatFx !== 'simple' && state.settings.animations);
-  const counting = fancy && motionAllowed();
   const shownLife = useCountedNumber(life, counting);
 
   useEffect(() => {
@@ -213,8 +275,9 @@ export function PlayerPlate({
         compact ? styles.compact : '',
         targetable ? styles.targetable : '',
         selected ? styles.selected : '',
-        player.hasLeft ? styles.left : '',
+        out ? styles.left : '',
         outOfRange ? styles.outOfRange : '',
+        isPartner ? styles.partner : '',
         player.isActive ? styles.active : '',
         deciding ? styles.deciding : '',
       ].join(' ')}
@@ -226,7 +289,7 @@ export function PlayerPlate({
       onPointerLeave={onHoverChange ? () => onHoverChange(false) : undefined}
       aria-label={out
         ? t('match.plate.aria.lost', { name: player.name ?? '' })
-        : `${player.name}, ${life} life${disconnected ? `, ${t('match.plate.aria.disconnected')}` : ''}${outOfRange ? ', out of range' : ''}${targetable ? ', can be targeted' : ''}`}
+        : `${player.name}${isPartner ? `, ${t('match.plate.aria.partner')}` : ''}, ${life} life${disconnected ? `, ${t('match.plate.aria.disconnected')}` : ''}${outOfRange ? ', out of range' : ''}${targetable ? ', can be targeted' : ''}`}
       onClick={() => targetable && onClick()}
       onKeyDown={(event) => {
         if (targetable && isMatchObjectKey(event.nativeEvent)) {
@@ -235,6 +298,7 @@ export function PlayerPlate({
         }
       }}
       data-object-id={player.playerId}
+      data-partner={isPartner ? '' : undefined}
       data-player
     >
       <PlateFrame frame={supporterRing ? null : look?.frame}>
@@ -255,6 +319,7 @@ export function PlayerPlate({
         <div className={styles.name}>
           {player.name}
           <LevelBadge level={look?.level} />
+          {isPartner && <span className={styles.partnerTag}>{t('match.plate.partner')}</span>}
           {look?.flair === 'heart' && <Heart className={styles.flair} size={14} fill="currentColor" role="img" aria-label={t('shell.supporter')} />}
           {out && <span className={styles.range}>{t('match.plate.lost')}</span>}
           {disconnected && (
