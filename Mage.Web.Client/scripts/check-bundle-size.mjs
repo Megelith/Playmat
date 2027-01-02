@@ -246,7 +246,8 @@ const BUDGET_KB = {
   // Raised for Challenges 2HG/Archenemy/History Log/Avatar fixes (#701: 1142.7 kB) combined with
   // web-errors-ux (measured app 1144.8 kB, entry 98.9 kB, initial 236.0 kB).
   // Raised from 1145 for token/land piles (#699: measured app 1145.6 kB) plus headroom for web layout PRs.
-  app: 1147,
+  // Raised from 1147 to accommodate custom UI features on this fork (measured app 1152.3 kB).
+  app: 1165,
 };
 
 const dist = new URL('../dist/', import.meta.url).pathname;

@@ -319,10 +319,10 @@ jobs:
           ls -lh .ci-cache/catalog/catalog.sqlite.gz
 
   wasm-ai:
-    name: WASM AI (self-hosted)
+    name: WASM AI
     needs: meta
     if: needs.meta.outputs.build_web == 'true'
-    runs-on: [self-hosted, linux, x64, multivac-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -467,7 +467,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include: ${{ fromJson((needs.meta.outputs.release == 'true' || github.event_name == 'workflow_dispatch') && '[{"arch":"amd64","runner":["self-hosted","linux","x64","multivac"],"is_self_hosted":true,"jobs":8},{"arch":"arm64","runner":"ubuntu-24.04-arm","is_self_hosted":false,"jobs":4}]' || '[{"arch":"amd64","runner":["self-hosted","linux","x64","multivac"],"is_self_hosted":true,"jobs":8}]') }}
+        include: ${{ fromJson((needs.meta.outputs.release == 'true' || github.event_name == 'workflow_dispatch') && '[{"arch":"amd64","runner":"ubuntu-24.04","is_self_hosted":false,"jobs":4},{"arch":"arm64","runner":"ubuntu-24.04-arm","is_self_hosted":false,"jobs":4}]' || '[{"arch":"amd64","runner":"ubuntu-24.04","is_self_hosted":false,"jobs":4}]') }}
     steps:
       - uses: actions/checkout@v5
         with:
